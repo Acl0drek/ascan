@@ -44,8 +44,8 @@ func Banner() {
 	}
 	fmt.Println("└" + strings.Repeat("─", maxLen+2) + "┘")
 	metadata := []string{
-		fmt.Sprintf("ASCAN v%s  |  Author: Acl0", version),
-		"GitHub: https://github.com/ddrsk/ascan",
+		fmt.Sprintf("ASCAN v%s  |  Author: Acl0drek", version),
+		"GitHub: https://github.com/Acl0drek/ascan",
 	}
 	for _, line := range metadata {
 		padding := max(0, (maxLen+4-utf8.RuneCountInString(line))/2)

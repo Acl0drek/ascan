@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // escapeControlChars 转义控制字符
@@ -715,9 +716,24 @@ func (w *CSVWriter) writeSection(title string, headers []string, results []*Scan
 	_ = w.csvWriter.Write(headers)
 
 	for _, result := range results {
-		_ = w.csvWriter.Write(formatter(result))
+		row := formatter(result)
+		for i, value := range row {
+			row[i] = csvText(value)
+		}
+		_ = w.csvWriter.Write(row)
 	}
 	_ = w.csvWriter.Write([]string{})
+}
+
+// CSV 引号只处理分隔符，电子表格仍可能将外部文本当作公式。
+func csvText(value string) string {
+	trimmed := strings.TrimLeftFunc(value, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r) || r == '\uFEFF'
+	})
+	if trimmed != "" && strings.ContainsAny(trimmed[:1], "=+-@") {
+		return "'" + value
+	}
+	return value
 }
 
 func (w *CSVWriter) formatHostRecord(result *ScanResult) []string {
