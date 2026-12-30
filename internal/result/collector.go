@@ -75,8 +75,8 @@ func (c *Collector) Add(r *Result) error {
 	}
 
 	if duplicate, merged := c.addOrMergeLocked(r); duplicate {
-		if merged && c.manager != nil {
-			return c.manager.SaveResult(c.convertResult(r))
+		if merged != nil && c.manager != nil {
+			return c.manager.SaveResult(c.convertResult(merged))
 		}
 		return nil
 	}
@@ -86,40 +86,37 @@ func (c *Collector) Add(r *Result) error {
 	return c.manager.SaveResult(scanResult)
 }
 
-// addOrMergeLocked 检查重复并合并服务详情。返回值: 是否重复、是否发生合并。
-func (c *Collector) addOrMergeLocked(r *Result) (bool, bool) {
+// addOrMergeLocked 检查重复并合并服务详情。返回值: 是否重复、合并后的结果（仅服务合并时非 nil）。
+func (c *Collector) addOrMergeLocked(r *Result) (bool, *Result) {
 	switch r.Type {
 	case HOST:
 		if c.seenHosts[r.Host] {
-			return true, false
+			return true, nil
 		}
 		c.seenHosts[r.Host] = true
 	case PORT:
 		key := resultIdentityKey(r)
 		if c.seenPorts[key] {
-			return true, false
+			return true, nil
 		}
 		c.seenPorts[key] = true
 	case SERVICE:
 		key := resultIdentityKey(r)
 		if idx, ok := c.seenServices[key]; ok {
-			current := c.results[idx]
-			mergeResultDetails(current, r)
-			if resultCompleteness(r) > resultCompleteness(current) {
-				c.results[idx] = r
-			}
-			return true, true
+			merged := mergeResultDetails(c.results[idx], r)
+			c.results[idx] = merged
+			return true, merged
 		}
 		c.seenServices[key] = len(c.results)
 	case VULN:
 		key := vulnDedupeKey(r)
 		if c.seenVulns[key] {
-			return true, false
+			return true, nil
 		}
 		c.seenVulns[key] = true
 	}
 	c.results = append(c.results, r)
-	return false, false
+	return false, nil
 }
 
 // convertResult 将内部 Result 转换为 output.ScanResult
@@ -171,29 +168,36 @@ func (c *Collector) convertResult(r *Result) *output.ScanResult {
 	}
 }
 
-func mergeResultDetails(oldResult, newResult *Result) {
-	if oldResult == nil || newResult == nil {
-		return
+// mergeResultDetails 合并同一服务的两条结果：以更完整的一条为基，缺失字段由另一条补齐。
+// 返回新对象，不修改传入的任一 Result（避免污染调用方共享对象）。
+func mergeResultDetails(oldResult, newResult *Result) *Result {
+	if oldResult == nil {
+		return newResult
 	}
-	if oldResult.Details == nil {
-		oldResult.Details = make(map[string]any)
+	if newResult == nil {
+		return oldResult
 	}
-	if newResult.Details == nil {
-		newResult.Details = make(map[string]any)
+	base, other := oldResult, newResult
+	if resultCompleteness(newResult) > resultCompleteness(oldResult) {
+		base, other = newResult, oldResult
 	}
-	for key, value := range oldResult.Details {
-		if isEmptyValue(newResult.Details[key]) && !isEmptyValue(value) {
-			newResult.Details[key] = value
+	merged := *base
+	details := make(map[string]any, len(base.Details)+len(other.Details))
+	for key, value := range base.Details {
+		if !isEmptyValue(value) {
+			details[key] = value
 		}
 	}
-	for key, value := range newResult.Details {
-		if isEmptyValue(oldResult.Details[key]) && !isEmptyValue(value) {
-			oldResult.Details[key] = value
+	for key, value := range other.Details {
+		if isEmptyValue(details[key]) && !isEmptyValue(value) {
+			details[key] = value
 		}
 	}
-	if isEmptyStatus(oldResult.Status) && !isEmptyStatus(newResult.Status) {
-		oldResult.Status = newResult.Status
+	merged.Details = details
+	if isEmptyStatus(merged.Status) && !isEmptyStatus(other.Status) {
+		merged.Status = other.Status
 	}
+	return &merged
 }
 
 func resultCompleteness(r *Result) int {

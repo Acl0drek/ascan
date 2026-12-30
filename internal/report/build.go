@@ -65,8 +65,8 @@ func BuildData(results []*result.Result, startTime, endTime time.Time) *ReportDa
 			if r.Port > 0 {
 				hostPorts[r.Host][r.Port] = true
 			}
-			if isHighRiskPort(r.Port) && !highRiskPortSeen[fmt.Sprintf("%s:%d", r.Host, r.Port)] {
-				highRiskPortSeen[fmt.Sprintf("%s:%d", r.Host, r.Port)] = true
+			if isHighRiskPort(r.Port) && !highRiskPortSeen[highRiskPortKey(r)] {
+				highRiskPortSeen[highRiskPortKey(r)] = true
 				hostHighRiskPorts[r.Host] = true
 				data.HighRiskPorts = append(data.HighRiskPorts, HighRiskPortInfo{
 					IP:         r.Host,
@@ -82,8 +82,8 @@ func BuildData(results []*result.Result, startTime, endTime time.Time) *ReportDa
 				hostPorts[r.Host][r.Port] = true
 				hostServices[r.Host][r.Port] = true
 			}
-			if isHighRiskPort(r.Port) && !highRiskPortSeen[fmt.Sprintf("%s:%d", r.Host, r.Port)] {
-				highRiskPortSeen[fmt.Sprintf("%s:%d", r.Host, r.Port)] = true
+			if isHighRiskPort(r.Port) && !highRiskPortSeen[highRiskPortKey(r)] {
+				highRiskPortSeen[highRiskPortKey(r)] = true
 				hostHighRiskPorts[r.Host] = true
 				data.HighRiskPorts = append(data.HighRiskPorts, HighRiskPortInfo{
 					IP:         r.Host,
@@ -280,14 +280,23 @@ func sortData(data *ReportData) {
 	})
 }
 
+// highRiskPortKey 高风险端口去重键：区分协议（同端口 TCP/UDP 是不同资产）。
+func highRiskPortKey(r *result.Result) string {
+	proto := strings.ToLower(strings.TrimSpace(r.Protocol))
+	if proto == "" {
+		proto = "tcp"
+	}
+	return fmt.Sprintf("%s:%s:%d", r.Host, proto, r.Port)
+}
+
 // riskValue 风险等级排序权重（高危 4 > 中危 3 > 低危 2 > 安全 1）。
 func riskValue(level string) int {
-	switch level {
+	switch strings.ToLower(strings.TrimSpace(level)) {
 	case "高危", "critical":
 		return 4
 	case "中危", "high":
 		return 3
-	case "低危", "medium":
+	case "低危", "medium", "low":
 		return 2
 	default:
 		return 1

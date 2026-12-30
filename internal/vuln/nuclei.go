@@ -41,7 +41,8 @@ type NucleiEngine struct {
 	templateDir string
 	timeout     time.Duration
 	logger      *log.Logger
-	batchSize   int // P14 回归加固：批量目标策略——每批喂给 nuclei 的目标数上限
+	batchSize   int    // P14 回归加固：批量目标策略——每批喂给 nuclei 的目标数上限
+	proxyURL    string // 代理地址（含 scheme），通过 -proxy 传给 nuclei 子进程
 }
 
 // 默认批量大小：单次 nuclei 进程处理的目标数。
@@ -87,11 +88,29 @@ func (e *NucleiEngine) SetBatchSize(n int) {
 	}
 }
 
+// SetProxy 设置代理地址（SOCKS5 优先，其次 HTTP 代理）。raw 可为 host:port 或带 scheme 的 URL。
+func (e *NucleiEngine) SetProxy(socks5Proxy, httpProxy string) {
+	raw, scheme := strings.TrimSpace(socks5Proxy), "socks5"
+	if raw == "" {
+		raw, scheme = strings.TrimSpace(httpProxy), "http"
+	}
+	if raw == "" {
+		e.proxyURL = ""
+		return
+	}
+	if strings.Contains(raw, "://") {
+		e.proxyURL = raw
+		return
+	}
+	// user:pass@host:port / host:port 写法补全 scheme，nuclei 需要显式协议前缀
+	e.proxyURL = scheme + "://" + raw
+}
+
 // NucleiBatchStats 批量运行的统计与跳过原因（写入 scan_logs，回答"为什么没扫某些目标"）。
 type NucleiBatchStats struct {
 	TotalTargets int            `json:"total_targets"`
 	Batches      int            `json:"batches"`
-	Completed    int            `json:"completed"`   // 成功完成的批次覆盖的目标数
+	Completed    int            `json:"completed"` // 成功完成的批次覆盖的目标数
 	Hits         int            `json:"hits"`
 	Skipped      map[string]int `json:"skipped,omitempty"` // 跳过原因 -> 目标数
 }
@@ -218,6 +237,9 @@ func (e *NucleiEngine) Scan(ctx context.Context, targets []string) ([]NucleiResu
 	if e.templateDir != "" {
 		args = append(args, "-t", e.templateDir)
 	}
+	if e.proxyURL != "" {
+		args = append(args, "-proxy", e.proxyURL)
+	}
 
 	targetFile, err := os.CreateTemp("", "ascan-nuclei-targets-*.txt")
 	if err != nil {
@@ -295,6 +317,7 @@ func NewNucleiPlugin(cfg *config.ScanConfig, logger *log.Logger) *NucleiPlugin {
 		templateDir = cfg.PocPath
 	}
 	engine := NewNucleiEngine(binaryPath, templateDir, 10*time.Minute, logger)
+	engine.SetProxy(cfg.Socks5Proxy, cfg.HTTPProxy)
 	if !engine.IsAvailable() {
 		logger.Basef("Nuclei not available at: %s, skipping", binaryPath)
 		return nil

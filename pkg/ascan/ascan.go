@@ -12,6 +12,7 @@ package ascan
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -28,6 +29,7 @@ import (
 	"ascan/internal/log"
 	"ascan/internal/pipeline"
 	"ascan/internal/portscan"
+	"ascan/internal/report"
 	"ascan/internal/result"
 	"ascan/internal/scanopt"
 	"ascan/internal/service"
@@ -45,15 +47,18 @@ var (
 	ErrPaused = errors.New("ascan: scan paused")
 	// ErrStopped 扫描已被控制通道停止（流水线控制检查触发，非本进程 Stop）。
 	ErrStopped = errors.New("ascan: scan stopped")
+	// ErrTimeout 扫描达到全局超时被截断（结果不完整）。
+	ErrTimeout = errors.New("ascan: scan timed out")
 )
 
 // Finding SDK 结果条目：与 CLI 报告同一套结果语义，仅暴露基础类型。
 type Finding struct {
-	Time   time.Time
-	Type   string // "HOST" / "PORT" / "SERVICE" / "VULN"
-	Host   string
-	Port   int
-	Status string
+	Time    time.Time
+	Type    string // "HOST" / "PORT" / "SERVICE" / "VULN"
+	Host    string
+	Port    int
+	Status  string
+	Details map[string]any // 结果详情快照（title/url/evidence/server/plugin 等），无详情时为 nil
 }
 
 // Finding 类型常量（与 result.Type 一致，供 FilterFindings/ResultsByType 使用）。
@@ -85,6 +90,10 @@ type Options struct {
 
 	OutputPath   string // 结果文件路径；空 = 临时文件
 	OutputFormat string // txt/json/csv，默认 txt
+
+	// —— 代理（可选）：与 CLI -proxy/-socks5 同一语义，SOCKS5 优先 ——
+	HTTPProxy   string // HTTP CONNECT 代理地址
+	Socks5Proxy string // SOCKS5 代理地址
 
 	// —— 任务库（可选）：设置后创建扫描记录并启用 Pause/Resume ——
 	DBPath      string // SQLite 路径；空 = 不落库（暂停/恢复不可用）
@@ -121,8 +130,9 @@ type Scan struct {
 
 	mu       sync.Mutex
 	findings []Finding
-	seen     map[*result.Result]struct{}
-	status   string // running / paused / stopped / completed / partial / failed
+	seen     map[string]string // 结果身份 -> Details 签名（去重并支持补全后再通知）
+	seenIdx  map[string]int    // 结果身份 -> findings 索引
+	status   string            // running / paused / stopped / completed / partial / failed / timeout
 }
 
 // Plan 返回该选项对应的扫描计划（与 CLI `-sp` 同一实现、同一语义）。
@@ -185,8 +195,10 @@ func Resume(parent context.Context, id int64, opts Options) (*Scan, error) {
 		db.Close()
 		return nil, err
 	}
-	// 与 CLI -resume 相同：目标列表来自记录，端口等运行参数来自当前 Options。
-	cfg.Targets, cfg.HostPorts = config.ParseTargets(rec.Targets, "", "", "")
+	// 与 CLI -resume 相同：目标列表来自记录，端口等运行参数来自当前 Options；
+	// 记录中的排除主机/端口等规则尽量一并恢复，避免恢复后目标集合被放大。
+	cfg.Targets, cfg.HostPorts = config.ResumeTargets(rec.Targets, rec.Config)
+	config.ApplyResumeConfig(cfg, rec.Config)
 	if rec.ProjectName != "" {
 		cfg.ProjectName = rec.ProjectName
 	}
@@ -238,6 +250,22 @@ func launch(parent context.Context, opts Options, cfg *config.ScanConfig, db *st
 		scheduler.Register(p)
 	}
 
+	// 代理拨号器：与 CLI 相同，自检通过后注入 PortScan/WebScan/POC 等阶段。
+	var proxyDialer scanopt.ProxyDialer
+	if cfg.Socks5Proxy != "" || cfg.HTTPProxy != "" {
+		check := scanopt.CheckProxy(cfg.Socks5Proxy, cfg.HTTPProxy, cfg.Timeout)
+		if !check.OK {
+			logger.Basef("[!] 代理自检失败 (%v): %v — 已降级为直连", check.Elapsed.Round(time.Millisecond), check.Err)
+			logger.Basef("[!] 提示: %s", check.Hint)
+			cfg.ConfigWarnings = append(cfg.ConfigWarnings, "代理自检失败已降级为直连: "+check.Err.Error())
+		} else if dialer, derr := scanopt.NewProxyDialer(cfg.Socks5Proxy, cfg.HTTPProxy, cfg.Timeout); derr != nil {
+			logger.Basef("代理拨号初始化失败，扫描将降级为直连: %v", derr)
+			cfg.ConfigWarnings = append(cfg.ConfigWarnings, "代理拨号初始化失败，扫描已降级为直连")
+		} else {
+			proxyDialer = dialer
+		}
+	}
+
 	pctx := &pipeline.Context{
 		RunContext:    runCtx,
 		Config:        cfg,
@@ -248,6 +276,7 @@ func launch(parent context.Context, opts Options, cfg *config.ScanConfig, db *st
 		ConnPool:      connPool,
 		DNSCache:      dnsCache,
 		Scheduler:     scheduler,
+		ProxyDialer:   proxyDialer,
 		Resume:        resume,
 		SkipDiscovery: skipDiscovery,
 	}
@@ -262,7 +291,8 @@ func launch(parent context.Context, opts Options, cfg *config.ScanConfig, db *st
 		done:      make(chan struct{}),
 		collector: collector,
 		onFinding: opts.OnFinding,
-		seen:      make(map[*result.Result]struct{}),
+		seen:      make(map[string]string),
+		seenIdx:   make(map[string]int),
 		store:     db,
 		scanID:    scanID,
 		status:    "running",
@@ -290,7 +320,12 @@ func launch(parent context.Context, opts Options, cfg *config.ScanConfig, db *st
 			status = "paused"
 		case errors.Is(err, pipeline.ErrScanStopped):
 			status = "stopped"
-		case errors.Is(runCtx.Err(), context.Canceled), errors.Is(runCtx.Err(), context.DeadlineExceeded):
+		case errors.Is(runCtx.Err(), context.DeadlineExceeded):
+			status = "timeout"
+			if err == nil {
+				err = context.DeadlineExceeded
+			}
+		case errors.Is(runCtx.Err(), context.Canceled):
 			status = "stopped"
 		case err != nil:
 			status = "failed"
@@ -300,7 +335,9 @@ func launch(parent context.Context, opts Options, cfg *config.ScanConfig, db *st
 		}
 		if db != nil {
 			agg := aggregator.Aggregate(collector.Results())
-			_ = db.UpdateScanStatus(scanID, status, agg.TotalHosts, agg.TotalPorts, agg.TotalVulns)
+			if err := report.SaveReport(db, scanID, agg, status); err != nil {
+				logger.Errorf("SDK 落库扫描结果失败: %v", err)
+			}
 		}
 
 		s.mu.Lock()
@@ -323,7 +360,9 @@ func mapRunError(err error) error {
 		return ErrPaused
 	case errors.Is(err, pipeline.ErrScanStopped):
 		return ErrStopped
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, context.DeadlineExceeded):
+		return ErrTimeout
+	case errors.Is(err, context.Canceled):
 		return nil
 	default:
 		return err
@@ -391,7 +430,10 @@ func (s *Scan) Results() []Finding {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]Finding, len(s.findings))
-	copy(out, s.findings)
+	for i, f := range s.findings {
+		f.Details = cloneFindingDetails(f.Details)
+		out[i] = f
+	}
 	return out
 }
 
@@ -456,15 +498,32 @@ func buildConfig(opts Options) (*config.ScanConfig, error) {
 	}
 
 	cfg := config.DefaultConfig()
-	cfg.Targets = append([]string(nil), opts.Targets...)
+	cfg.RawTargets = strings.Join(opts.Targets, ",")
+	if len(opts.Targets) > 0 {
+		cfg.Targets, cfg.HostPorts = config.ParseTargets(cfg.RawTargets, "", "", "")
+		if len(cfg.Targets) == 0 && len(cfg.HostPorts) == 0 {
+			return nil, fmt.Errorf("ascan: no valid targets parsed from %q", cfg.RawTargets)
+		}
+	}
 	cfg.URLs = append([]string(nil), opts.URLs...)
 	cfg.Ports = append([]int(nil), opts.Ports...)
+	if len(opts.Ports) > 0 {
+		parts := make([]string, len(opts.Ports))
+		for i, p := range opts.Ports {
+			parts[i] = fmt.Sprint(p)
+		}
+		cfg.RawPorts = strings.Join(parts, ",")
+	}
 	cfg.UDPPorts = append([]int(nil), opts.UDPPorts...)
+	cfg.EnableUDPScan = len(opts.UDPPorts) > 0
 	cfg.LocalMode = opts.LocalMode
 	cfg.DisablePing = opts.DisableAlive
+	// SDK 无口令参数入口，沿用 CLI 的内置默认口令字典；否则弱口令检查将无口令可试。
+	cfg.Passwords = append([]string(nil), config.DefaultPasswords...)
 
 	if opts.Threads > 0 {
 		cfg.Threads = opts.Threads
+		cfg.ThreadsExplicit = true
 	}
 	if opts.TimeoutSec > 0 {
 		cfg.Timeout = time.Duration(opts.TimeoutSec) * time.Second
@@ -477,6 +536,13 @@ func buildConfig(opts Options) (*config.ScanConfig, error) {
 	if cfg.OutputFormat == "" {
 		cfg.OutputFormat = "txt"
 	}
+	switch cfg.OutputFormat {
+	case "txt", "json", "csv":
+	default:
+		return nil, fmt.Errorf("ascan: unsupported output format %q (want txt/json/csv)", cfg.OutputFormat)
+	}
+	cfg.HTTPProxy = strings.TrimSpace(opts.HTTPProxy)
+	cfg.Socks5Proxy = strings.TrimSpace(opts.Socks5Proxy)
 	cfg.ProjectName = strings.TrimSpace(opts.ProjectName)
 
 	// 安全集合：显式允许才启用高危/外联能力（4.2 验收标准）。
@@ -512,25 +578,58 @@ func newCollector(opts Options) (*result.Collector, func(), error) {
 }
 
 // drain 增量拉取 collector 新结果，转换为 Finding 并触发 OnFinding。
+// 去重基于结果身份（类型/主机/协议/端口/状态）+ Details 签名：collector.Results()
+// 每次返回新克隆对象，不能按指针去重；同一条结果被后续合并补全时更新原条目并再次通知。
 func (s *Scan) drain() {
 	if s.collector == nil {
 		return
 	}
 	for _, r := range s.collector.Results() {
+		key := fmt.Sprintf("%s|%s|%s|%d|%s", r.Type, r.Host, r.Protocol, r.Port, r.Status)
+		sig := resultSignature(r)
 		s.mu.Lock()
-		if _, ok := s.seen[r]; ok {
+		if prev, ok := s.seen[key]; ok && prev == sig {
 			s.mu.Unlock()
 			continue
 		}
-		s.seen[r] = struct{}{}
-		f := Finding{Time: r.Time, Type: string(r.Type), Host: r.Host, Port: r.Port, Status: r.Status}
-		s.findings = append(s.findings, f)
+		f := Finding{Time: r.Time, Type: string(r.Type), Host: r.Host, Port: r.Port, Status: r.Status, Details: cloneFindingDetails(r.Details)}
+		if idx, ok := s.seenIdx[key]; ok {
+			s.findings[idx] = f
+		} else {
+			s.seenIdx[key] = len(s.findings)
+			s.findings = append(s.findings, f)
+		}
+		s.seen[key] = sig
 		cb := s.onFinding
 		s.mu.Unlock()
 		if cb != nil {
 			cb(f)
 		}
 	}
+}
+
+// cloneFindingDetails 复制结果详情 map，避免 SDK 内部状态被调用方修改。
+func cloneFindingDetails(details map[string]any) map[string]any {
+	if len(details) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(details))
+	for k, v := range details {
+		out[k] = v
+	}
+	return out
+}
+
+// resultSignature 返回结果详情签名（json.Marshal 对 map 键排序，输出稳定）。
+func resultSignature(r *result.Result) string {
+	if r == nil || len(r.Details) == 0 {
+		return ""
+	}
+	data, err := json.Marshal(r.Details)
+	if err != nil {
+		return fmt.Sprint(r.Details)
+	}
+	return string(data)
 }
 
 // pump 周期性增量拉取结果并触发进度/结果回调。

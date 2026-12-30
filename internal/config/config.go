@@ -18,6 +18,7 @@ type ScanConfig struct {
 	RawTargets      string
 	RawPorts        string
 	RawExcludePorts string
+	RawExcludeHosts string
 	RawURLs         string
 	ProjectName     string
 
@@ -87,7 +88,7 @@ type ScanConfig struct {
 
 	// P6-P8: WebScan / Web 指纹 / WebPoc
 	EnableWebPoc                bool    // 是否启用 WebPocScan（默认关闭，受 -nopoc 约束）
-	WebPocLevel                 string  // safe / default(默认) / deep；-full 强制 deep
+	WebPocLevel                 string  // safe(默认) / default / deep；-full 强制 deep
 	WebPocAssetRequestBudget    int     // 单个 Web 资产允许的 POC 请求总数
 	WebPocTemplateRequestBudget int     // 单个模板允许的最大请求数
 	WebPocBatchSize             int     // WebPocScan 每批处理的资产数

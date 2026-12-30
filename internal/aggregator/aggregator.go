@@ -141,7 +141,7 @@ func Aggregate(results []*result.Result) *Report {
 		switch r.Type {
 		case result.PORT:
 			if r.Port > 0 {
-				key := fmt.Sprintf("%s:%d", host, r.Port)
+				key := assetPortKey(host, r.Protocol, r.Port)
 				if !portSet[key] {
 					portSet[key] = true
 					summary.Ports = append(summary.Ports, r.Port)
@@ -160,7 +160,7 @@ func Aggregate(results []*result.Result) *Report {
 					}
 					portService[r.Port][entry.Service]++
 				}
-				key := fmt.Sprintf("%s:%d", host, r.Port)
+				key := assetPortKey(host, r.Protocol, r.Port)
 				if !portSet[key] {
 					portSet[key] = true
 					summary.Ports = append(summary.Ports, r.Port)
@@ -415,16 +415,41 @@ func stringSetSorted(values []string) []string {
 	return out
 }
 
+// assetPortKey 资产端口去重键：区分协议（同端口 TCP/UDP 为不同资产）。
+func assetPortKey(host, protocol string, port int) string {
+	proto := strings.ToLower(strings.TrimSpace(protocol))
+	if proto == "" {
+		proto = "tcp"
+	}
+	return fmt.Sprintf("%s:%s:%d", host, proto, port)
+}
+
 func calcSeverity(v VulnEntry) float64 {
 	base := 5.0
+
+	// 插件名优先：部分插件只写 status="vulnerable"（如 MS17010/SMBGhost），
+	// 但插件名本身已能表达高危等级，避免落入默认 5.0 档。
+	plugin := strings.ToLower(v.Plugin)
+	switch {
+	case strings.Contains(plugin, "ms17010"), strings.Contains(plugin, "smbghost"), strings.Contains(plugin, "eternalblue"):
+		base = 9.8
+	case strings.Contains(plugin, "rce"):
+		base = 9.0
+	case strings.Contains(plugin, "weak") || strings.Contains(plugin, "brute"):
+		base = 7.5
+	}
 
 	switch strings.ToLower(firstNonEmpty(v.Type, v.Plugin)) {
 	case "rce", "ms17010", "smbghost":
 		base = 9.8
 	case "unauth", "unauthorized":
 		base = 8.0
-	case "weak-password":
+	case "weak-password", "weak_password", "weak":
 		base = 7.5
+	case "vulnerable", "vuln":
+		if base < 7.0 {
+			base = 7.0
+		}
 	case "info-leak":
 		base = 4.0
 	case "info":
@@ -729,10 +754,11 @@ func humanDuration(d time.Duration) string {
 
 func truncateForSummary(s string, maxLen int) string {
 	s = strings.TrimSpace(s)
-	if maxLen <= 3 || len(s) <= maxLen {
+	runes := []rune(s)
+	if maxLen <= 3 || len(runes) <= maxLen {
 		return s
 	}
-	return s[:maxLen-3] + "..."
+	return string(runes[:maxLen-3]) + "..."
 }
 
 // =============================================================================

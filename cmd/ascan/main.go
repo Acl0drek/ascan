@@ -87,21 +87,6 @@ func main() {
 		}
 	}
 
-	// 初始化结果收集器
-	var collector *result.Collector
-	if !cfg.DisableSave {
-		var err error
-		collector, err = result.NewCollector(cfg.OutputPath, cfg.OutputFormat)
-		if err != nil {
-			logger.Errorf("初始化输出失败: %v", err)
-			os.Exit(1)
-		}
-		defer collector.Close()
-	} else {
-		collector, _ = result.NewCollector(os.DevNull, "txt")
-		defer collector.Close()
-	}
-
 	// 创建扫描记录（或恢复已暂停的扫描）
 	var scanID int64
 	// P14-L7: 断点恢复状态（仅 -resume 且存在有效 PortScan 断点时非 nil）。
@@ -121,8 +106,10 @@ func main() {
 			logger.Errorf("扫描 #%d 无可恢复的目标", cfg.ResumeID)
 			os.Exit(1)
 		}
-		// 用原扫描的目标重建目标列表，结果回写同一 scanID
-		cfg.Targets, cfg.HostPorts = config.ParseTargets(rec.Targets, "", "", "")
+		// 用原扫描的目标重建目标列表，结果回写同一 scanID；
+		// 同时恢复记录中的排除主机与端口配置，避免恢复后目标集合被放大。
+		cfg.Targets, cfg.HostPorts = config.ResumeTargets(rec.Targets, rec.Config)
+		config.ApplyResumeConfig(cfg, rec.Config)
 		cfg.RawTargets = rec.Targets
 		cfg.ProjectName = rec.ProjectName
 		if !rec.StartTime.IsZero() {
@@ -159,6 +146,21 @@ func main() {
 		addScanLog(db, scanID, "INFO", "Scan", "scan started: "+targets)
 	}
 
+	// 初始化结果收集器：放在扫描记录/恢复校验之后，避免恢复失败或参数错误时提前截断既有输出文件。
+	var collector *result.Collector
+	if !cfg.DisableSave {
+		var err error
+		collector, err = result.NewCollector(cfg.OutputPath, cfg.OutputFormat)
+		if err != nil {
+			logger.Errorf("初始化输出失败: %v", err)
+			os.Exit(1)
+		}
+		defer collector.Close()
+	} else {
+		collector, _ = result.NewCollector(os.DevNull, "txt")
+		defer collector.Close()
+	}
+
 	// 注册中断处理：保证 Ctrl+C 时结果不丢失
 	// （flush 输出文件 + 落库当前已收集结果，再退出）
 	signalCtx, signalCancel := context.WithCancel(context.Background())
@@ -177,11 +179,11 @@ func main() {
 			if current, err := db.GetScanStatus(scanID); err == nil && current == "stopped" {
 				status = "stopped"
 			}
-			db.UpdateScanStatus(scanID, status,
-				partial.TotalHosts, partial.TotalPorts, partial.TotalVulns)
 			addScanLog(db, scanID, "WARN", "Scan", "scan interrupted, saved partial results")
 			// P1: 批量写入
-			report.SaveReport(db, scanID, partial, status)
+			if err := report.SaveReport(db, scanID, partial, status); err != nil {
+				logger.Errorf("中断时落库部分结果失败: %v", err)
+			}
 			db.Close()
 		}
 		// flush 并关闭输出文件，避免缓冲结果丢失
@@ -345,7 +347,9 @@ func main() {
 			case errors.Is(err, pipeline.ErrScanStopped):
 				status = "stopped"
 			}
-			report.SaveScanReport(db, scanID, collector, status)
+			if err := report.SaveScanReport(db, scanID, collector, status); err != nil {
+				logger.Errorf("失败时落库部分结果失败: %v", err)
+			}
 			addScanLog(db, scanID, "ERROR", "Scan", fmt.Sprintf("scan finished with status=%s: %v", status, err))
 		}
 		if errors.Is(err, pipeline.ErrScanPaused) || errors.Is(err, pipeline.ErrScanStopped) {
@@ -389,7 +393,9 @@ func main() {
 		addScanLog(db, scanID, "INFO", "Scan", fmt.Sprintf("scan finished: status=%s hosts=%d ports=%d services=%d vulns=%d",
 			finalStatus, rpt.TotalHosts, rpt.TotalPorts, rpt.TotalServices, rpt.TotalVulns))
 		// P1: 批量写入 — 即使无漏洞也写入主机资产（端口/服务信息）
-		report.SaveReport(db, scanID, rpt, finalStatus)
+		if err := report.SaveReport(db, scanID, rpt, finalStatus); err != nil {
+			logger.Errorf("落库扫描结果失败: %v", err)
+		}
 	}
 
 	// Flush the raw writer before a formatted report can reuse its TXT path.

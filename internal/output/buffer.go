@@ -63,11 +63,14 @@ func (b *ResultBuffer) Add(result *ScanResult) {
 			b.seenServices[key] = len(b.ServiceResults)
 			b.ServiceResults = append(b.ServiceResults, result)
 		} else {
-			replace := b.isMoreComplete(result, b.ServiceResults[idx])
-			b.mergeDetails(b.ServiceResults[idx], result)
-			// 保留信息更完整的记录，同时保留另一条记录补充的字段
-			if replace {
+			// 保留信息更完整的一条作为基记录，仅用另一条补齐缺失字段，
+			// 不再双向回填，避免两条结果互相污染 Details。
+			old := b.ServiceResults[idx]
+			if b.isMoreComplete(result, old) {
+				b.mergeDetails(result, old)
 				b.ServiceResults[idx] = result
+			} else {
+				b.mergeDetails(old, result)
 			}
 		}
 	case TypeVuln:
@@ -78,26 +81,37 @@ func (b *ResultBuffer) Add(result *ScanResult) {
 	}
 }
 
-func (b *ResultBuffer) mergeDetails(oldResult, newResult *ScanResult) {
-	if oldResult == nil || newResult == nil {
+// mergeDetails 用 src 补齐 dst 中缺失的详情字段（不覆盖 dst 已有值）。
+func (b *ResultBuffer) mergeDetails(dst, src *ScanResult) {
+	if dst == nil || src == nil {
 		return
 	}
-	if oldResult.Details == nil {
-		oldResult.Details = make(map[string]interface{})
+	if len(src.Details) == 0 {
+		return
 	}
-	if newResult.Details == nil {
-		newResult.Details = make(map[string]interface{})
+	if dst.Details == nil {
+		dst.Details = make(map[string]interface{}, len(src.Details))
 	}
-	for k, v := range oldResult.Details {
-		if _, exists := newResult.Details[k]; !exists {
-			newResult.Details[k] = v
+	for k, v := range src.Details {
+		if _, exists := dst.Details[k]; !exists {
+			dst.Details[k] = v
 		}
 	}
-	for k, v := range newResult.Details {
-		if _, exists := oldResult.Details[k]; !exists {
-			oldResult.Details[k] = v
+}
+
+// portScopedKey 生成端口级去重键：target:port|protocol（同端口 TCP/UDP 为不同资产）。
+func portScopedKey(result *ScanResult) string {
+	target := result.Target
+	proto := "tcp"
+	if result.Details != nil {
+		if port, ok := result.Details["port"]; ok {
+			target = targetWithPort(result.Target, port)
+		}
+		if p := outputDetailString(result.Details, "protocol"); p != "" {
+			proto = strings.ToLower(p)
 		}
 	}
+	return target + "|" + proto
 }
 
 // generateKey 生成结果的唯一键（用于去重）
@@ -106,14 +120,9 @@ func (b *ResultBuffer) generateKey(result *ScanResult) string {
 	case TypeHost:
 		return result.Target
 	case TypePort:
-		if result.Details != nil {
-			if port, ok := result.Details["port"]; ok {
-				return targetWithPort(result.Target, port)
-			}
-		}
-		return result.Target
+		return portScopedKey(result)
 	case TypeService:
-		return result.Target
+		return portScopedKey(result)
 	case TypeVuln:
 		return vulnOutputKey(result)
 	default:

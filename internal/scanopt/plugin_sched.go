@@ -184,8 +184,8 @@ func (ps *PluginScheduler) Reset() {
 var DefaultPluginPriorities = []PluginPriority{
 	// Tier 1: 信息收集（所有端口，高并发）
 	{Name: "dns", Tier: TierInfoCollection, Priority: 1, Ports: []int{53}, Protocol: "dns", Weight: 1},
-	{Name: "ssh", Tier: TierInfoCollection, Priority: 2, Protocol: "ssh", Weight: 2},
-	{Name: "http", Tier: TierInfoCollection, Priority: 3, Protocol: "http", Weight: 3},
+	{Name: "netbios", Tier: TierInfoCollection, Priority: 2, Ports: []int{139, 445}, Protocol: "netbios", Weight: 1},
+	{Name: "findnet", Tier: TierInfoCollection, Priority: 3, Ports: []int{135}, Protocol: "rpc", Weight: 1},
 
 	// Tier 2: 漏洞检测（匹配端口，中并发）
 	{Name: "ms17010", Tier: TierVulnDetection, Priority: 10, Ports: []int{445}, Protocol: "smb", Weight: 2},
@@ -222,7 +222,6 @@ var DefaultPluginPriorities = []PluginPriority{
 	{Name: "ftp", Tier: TierBruteForce, Priority: 46, Ports: []int{21}, Weight: 2},
 	{Name: "rdp", Tier: TierBruteForce, Priority: 47, Ports: []int{3389}, Weight: 3},
 	{Name: "smb", Tier: TierBruteForce, Priority: 48, Ports: []int{445}, Weight: 3},
-	{Name: "smb2", Tier: TierBruteForce, Priority: 49, Ports: []int{445}, Weight: 3},
 	{Name: "ssh", Tier: TierBruteForce, Priority: 50, Ports: []int{22}, Weight: 2},
 	{Name: "telnet", Tier: TierBruteForce, Priority: 51, Ports: []int{23}, Weight: 2},
 	{Name: "vnc", Tier: TierBruteForce, Priority: 52, Ports: []int{5900}, Weight: 2},
@@ -231,6 +230,8 @@ var DefaultPluginPriorities = []PluginPriority{
 	{Name: "snmp", Tier: TierBruteForce, Priority: 55, Ports: []int{161}, Weight: 2},
 	{Name: "rsync", Tier: TierBruteForce, Priority: 56, Ports: []int{873}, Weight: 2},
 	{Name: "memcached", Tier: TierBruteForce, Priority: 57, Ports: []int{11211}, Weight: 1},
+	{Name: "imap", Tier: TierBruteForce, Priority: 58, Ports: []int{143, 993}, Weight: 2},
+	{Name: "pop3", Tier: TierBruteForce, Priority: 59, Ports: []int{110, 995}, Weight: 2},
 
 	// Tier 4: 深度探测（低并发）
 	{Name: "elasticsearch", Tier: TierDeepFingerprint, Priority: 60, Ports: []int{9200}, Weight: 2},

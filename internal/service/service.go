@@ -87,7 +87,7 @@ func (s *Stage) Run(ctx *pipeline.Context) error {
 		return nil
 	}
 
-	// 完整模式：使用指纹引擎进行专业级探测
+	// 完整模式（需显式启用 EnableFinger / -fingerprint）：使用指纹引擎进行专业级探测
 	s.fpEngine.SetMaxRarity(7)
 	s.fpEngine.SetMaxProbes(3)
 

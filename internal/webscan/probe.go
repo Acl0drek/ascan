@@ -213,7 +213,9 @@ func webHTTPClient(timeout time.Duration, cfg *config.ScanConfig, followRedirect
 	return client
 }
 
-func probeFingerprintPath(parent context.Context, baseURL, requestPath string, cfg *config.ScanConfig) ([]byte, string, error) {
+func probeFingerprintPath(parent context.Context, baseURL, requestPath string, cfg *config.ScanConfig, dialer interface {
+	DialContext(ctx context.Context, network, addr string) (net.Conn, error)
+}) ([]byte, string, error) {
 	timeout := defaultProbeRTT
 	if cfg != nil && cfg.WebTimeout > 0 {
 		timeout = cfg.WebTimeout
@@ -224,7 +226,7 @@ func probeFingerprintPath(parent context.Context, baseURL, requestPath string, c
 	if targetURL == "" {
 		return nil, "", fmt.Errorf("invalid fingerprint path %q", requestPath)
 	}
-	client := webHTTPClient(timeout, cfg, true, nil)
+	client := webHTTPClient(timeout, cfg, true, dialer)
 	defer client.CloseIdleConnections()
 	resp, body, err := doWebGet(ctx, client, targetURL, cfg)
 	if err != nil {

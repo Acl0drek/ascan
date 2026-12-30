@@ -16,6 +16,7 @@ import (
 
 	"ascan/internal/config"
 	"ascan/internal/pipeline"
+	"ascan/internal/scanopt"
 )
 
 const (
@@ -28,6 +29,8 @@ type Options struct {
 	UserAgent string
 	Cookie    string
 	Proxy     string
+	// Dialer 自定义拨号器（如 SOCKS5 代理），非 nil 时优先于 Proxy
+	Dialer func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // Result 单个模板命中结果
@@ -198,6 +201,13 @@ func ExecutorFromConfig(cfg *config.ScanConfig) *Executor {
 		Cookie:    cfg.Cookie,
 		Proxy:     cfg.HTTPProxy,
 	}
+	// SOCKS5 优先：通过统一 ProxyDialer 拨号（POC 与 Web 探测共用同一代理链）
+	if cfg.Socks5Proxy != "" {
+		if dialer, err := scanopt.NewProxyDialer(cfg.Socks5Proxy, "", cfg.WebTimeout); err == nil {
+			opts.Dialer = dialer.DialContext
+			opts.Proxy = "" // 避免 SOCKS5 之上再套一层 HTTP 代理
+		}
+	}
 	return NewExecutor(opts)
 }
 
@@ -205,7 +215,9 @@ func pocHTTPClient(opts Options, followRedirect bool) *http.Client {
 	transport := &http.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec
 	}
-	if opts.Proxy != "" {
+	if opts.Dialer != nil {
+		transport.DialContext = opts.Dialer
+	} else if opts.Proxy != "" {
 		if proxyURL, err := url.Parse(opts.Proxy); err == nil {
 			transport.Proxy = http.ProxyURL(proxyURL)
 		}

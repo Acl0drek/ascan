@@ -89,6 +89,7 @@ func (cfg *ScanConfig) RecordJSON(extra map[string]any) string {
 		"urls":                        rawOrFallback(cfg.RawURLs, strings.Join(cfg.URLs, ",")),
 		"ports":                       rawOrFallback(cfg.RawPorts, fmt.Sprint(len(cfg.Ports))+" ports"),
 		"exclude_ports":               rawOrFallback(cfg.RawExcludePorts, fmt.Sprint(len(cfg.ExcludePorts))+" ports"),
+		"exclude_hosts":               cfg.RawExcludeHosts,
 		"target_count":                len(cfg.Targets) + len(cfg.HostPorts) + len(cfg.URLs),
 		"port_count":                  len(cfg.Ports),
 		"exclude_port_count":          len(cfg.ExcludePorts),
@@ -141,6 +142,50 @@ func (cfg *ScanConfig) RecordJSON(extra map[string]any) string {
 		return ""
 	}
 	return string(b)
+}
+
+// ResumeTargets 依据扫描记录重建目标列表，并恢复记录中的排除主机规则。
+// 记录中的 targets 为原始输入，重新解析时若忽略排除规则会放大恢复后的目标集合。
+func ResumeTargets(targets, configJSON string) ([]string, []string) {
+	excludeHosts := ""
+	if strings.TrimSpace(configJSON) != "" {
+		var rec struct {
+			ExcludeHosts string `json:"exclude_hosts"`
+		}
+		if err := json.Unmarshal([]byte(configJSON), &rec); err == nil {
+			excludeHosts = rec.ExcludeHosts
+		}
+	}
+	return ParseTargets(targets, "", excludeHosts, "")
+}
+
+// ApplyResumeConfig 在恢复扫描时尽量沿用记录中的端口/排除端口配置：
+// 仅当当前配置未显式指定（默认端口或为空）时覆盖，显式参数优先。
+func ApplyResumeConfig(cfg *ScanConfig, configJSON string) {
+	if cfg == nil || strings.TrimSpace(configJSON) == "" {
+		return
+	}
+	var rec struct {
+		Ports        string `json:"ports"`
+		ExcludePorts string `json:"exclude_ports"`
+	}
+	if err := json.Unmarshal([]byte(configJSON), &rec); err != nil {
+		return
+	}
+	if cfg.RawPorts == "" || strings.HasPrefix(cfg.RawPorts, "default(") {
+		if spec := strings.TrimSpace(rec.Ports); spec != "" && !strings.HasPrefix(spec, "default(") && !strings.HasSuffix(spec, " ports") {
+			if ports := ParsePorts(spec); len(ports) > 0 {
+				cfg.Ports = ports
+				cfg.RawPorts = spec
+			}
+		}
+	}
+	if cfg.RawExcludePorts == "" {
+		if spec := strings.TrimSpace(rec.ExcludePorts); spec != "" && !strings.HasSuffix(spec, " ports") {
+			cfg.ExcludePorts = ParsePorts(spec)
+			cfg.RawExcludePorts = spec
+		}
+	}
 }
 
 // ValidateInput 校验扫描模式：主机/URL/本地三种模式必须指定且互斥（原 validateInput）。

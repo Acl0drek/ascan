@@ -2,6 +2,7 @@ package webscan
 
 import (
 	"context"
+	"net"
 	"sync/atomic"
 	"time"
 
@@ -16,6 +17,10 @@ type activeFingerprintController struct {
 	budget  int
 	sem     chan struct{}
 	limiter *concurrency.RateLimiter
+	// dialer 与普通 Web 探测一致的代理拨号器（SOCKS5/HTTP CONNECT），nil 表示直连/环境代理
+	dialer interface {
+		DialContext(ctx context.Context, network, addr string) (net.Conn, error)
+	}
 
 	requests atomic.Int64
 	hits     atomic.Int64
@@ -23,8 +28,10 @@ type activeFingerprintController struct {
 	timeouts atomic.Int64
 }
 
-func newActiveFingerprintController(cfg *config.ScanConfig) *activeFingerprintController {
-	controller := &activeFingerprintController{}
+func newActiveFingerprintController(cfg *config.ScanConfig, dialer interface {
+	DialContext(ctx context.Context, network, addr string) (net.Conn, error)
+}) *activeFingerprintController {
+	controller := &activeFingerprintController{dialer: dialer}
 	if cfg == nil || !cfg.EnableActiveFingerprint || cfg.FingerprintRequestBudget <= 0 {
 		return controller
 	}
@@ -59,7 +66,7 @@ func (c *activeFingerprintController) request(ctx context.Context, baseURL strin
 		return nil, "", ctx.Err()
 	}
 	c.requests.Add(1)
-	body, headers, err := probeFingerprintPath(ctx, baseURL, request.Path, cfg)
+	body, headers, err := probeFingerprintPath(ctx, baseURL, request.Path, cfg, c.dialer)
 	if err != nil {
 		c.errors.Add(1)
 		if isWebTimeoutError(err) {

@@ -215,8 +215,10 @@ func (s *Stage) Run(ctx *pipeline.Context) (runErr error) {
 		Common.SetScanContext(nil)
 	}()
 
-	// Phase 9: 使用插件调度器按优先级分级执行
-	if ctx.Scheduler != nil && !ctx.Config.DisablePoc {
+	// Phase 9: 使用插件调度器按优先级分级执行。
+	// 显式 -m 指定插件时走 resolvePlugins 精确匹配路径，否则调度器会忽略插件选择。
+	scanMode := strings.ToLower(strings.TrimSpace(ctx.Config.ScanMode))
+	if ctx.Scheduler != nil && !ctx.Config.DisablePoc && (scanMode == "" || scanMode == "all") {
 		return s.runWithScheduler(ctx, services, newPluginQuarantine())
 	}
 
@@ -253,8 +255,11 @@ func (s *Stage) Run(ctx *pipeline.Context) (runErr error) {
 
 	ctx.Logger.Basef("扫描任务: %d", len(tasks))
 
-	// 并发执行
-	threads := ctx.Config.Threads
+	// 并发执行（非调度路径：单模块并发度由 ModuleThreads 控制，避免一次拉起数百插件任务）
+	threads := ctx.Config.ModuleThreads
+	if threads <= 0 {
+		threads = ctx.Config.Threads
+	}
 	if threads <= 0 {
 		threads = 1
 	}
@@ -281,16 +286,12 @@ func (s *Stage) Run(ctx *pipeline.Context) (runErr error) {
 				wg.Done()
 			}()
 
-			// P0-2: 插件超时控制 — 非调度器模式使用模块超时或默认 10s
+			// P0-2: 插件超时控制 — 非调度器模式使用默认 10s 或全局超时 1/3（取较小值）。
+			// 全局超时本身极小时交给扫描级取消统一处理，避免把单插件预算压到毫秒级造成误报超时。
 			pluginTimeout := 10 * time.Second
-			if ctx.Config.ModuleThreads > 0 {
-				// 如果 ModuleThreads 被设置，说明用户期望更精细的控制，
-				// 使用全局超时的 1/3 作为单插件超时上限
-				if ctx.Config.GlobalTimeout > 0 {
-					computed := ctx.Config.GlobalTimeout / 3
-					if computed < pluginTimeout {
-						pluginTimeout = computed
-					}
+			if ctx.Config.GlobalTimeout > 0 {
+				if computed := ctx.Config.GlobalTimeout / 3; computed >= time.Second && computed < pluginTimeout {
+					pluginTimeout = computed
 				}
 			}
 			runPluginTask(ctx, p, target, credentialPluginTimeout(ctx.Config, p, pluginTimeout), nil)
@@ -357,10 +358,10 @@ func (s *Stage) runWithScheduler(ctx *pipeline.Context, services []pipeline.Serv
 		}
 		if t.tier == scanopt.TierBruteForce {
 			if ctx.Config.DisableBrute {
-				ctx.Logger.Base("弱口令检查: 已禁用")
-			} else {
-				ctx.Logger.Base("弱口令检查: 已启用，按识别到的服务执行")
+				ctx.Logger.Base("弱口令检查: 已禁用，跳过弱口令爆破级别")
+				continue
 			}
+			ctx.Logger.Base("弱口令检查: 已启用，按识别到的服务执行")
 		}
 		// P2-1: 跳过已完成的 Tier
 		if tierIdx < resumedFromTier {
@@ -761,7 +762,7 @@ func servicesFromWebAssets(assets []pipeline.WebAsset) []pipeline.ServiceResult 
 		if service == "" {
 			service = "http"
 		}
-		key := asset.Host + "|" + fmt.Sprint(asset.Port) + "|" + service + "|" + asset.URL
+		key := asset.Host + "|" + fmt.Sprint(asset.Port) + "|" + service
 		if _, ok := seen[key]; ok {
 			continue
 		}

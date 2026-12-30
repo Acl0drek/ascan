@@ -141,7 +141,7 @@ func (s *Stage) Run(ctx *pipeline.Context) error {
 		if ctx.Config.RawPortPriority != "" {
 			usablePorts = sortPortsByPriority(usablePorts, parseCustomPriority(ctx.Config.RawPortPriority))
 		}
-		ctx.Logger.Basef("增量分级扫描: Top10 -> Top100 -> Top1000 -> 剩余指定端口，共 %d 个端口；每个 IP:端口仅扫描一次，不按命中率跳过后续端口", len(usablePorts))
+		ctx.Logger.Basef("端口优先级排序扫描: Top10 -> Top100 -> Top1000 -> 剩余指定端口，共 %d 个端口；一次性排序后全量扫描，每个 IP:端口仅扫描一次", len(usablePorts))
 	}
 	iter := newTaskIterator(hosts, usablePorts)
 	totalTasks := iter.Total()

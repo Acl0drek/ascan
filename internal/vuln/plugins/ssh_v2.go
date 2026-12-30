@@ -145,16 +145,46 @@ func SshScanV2(ctx *vuln.PluginContext) error {
 	return nil
 }
 
-// attemptKeyAuthV2 尝试使用SSH密钥认证（使用 PluginContext）
-func attemptKeyAuthV2(ctx *vuln.PluginContext, username, keyPath string, timeout time.Duration) (bool, error) {
+// sshKeyCacheEntry 缓存已解析的 SSH 私钥（按路径 + mtime/size 失效）。
+type sshKeyCacheEntry struct {
+	modTime time.Time
+	size    int64
+	signer  ssh.Signer
+}
+
+var sshKeyCache sync.Map // path -> *sshKeyCacheEntry
+
+// loadSSHKeySigner 读取并解析 SSH 私钥，同一密钥在多次用户尝试间复用解析结果。
+func loadSSHKeySigner(keyPath string) (ssh.Signer, error) {
+	var modTime time.Time
+	var size int64
+	if st, err := os.Stat(keyPath); err == nil {
+		modTime, size = st.ModTime(), st.Size()
+		if v, ok := sshKeyCache.Load(keyPath); ok {
+			if e, ok := v.(*sshKeyCacheEntry); ok && e.modTime.Equal(modTime) && e.size == size {
+				return e.signer, nil
+			}
+		}
+	}
 	pemBytes, err := readFile(keyPath)
 	if err != nil {
-		return false, fmt.Errorf("读取密钥失败: %v", err)
+		return nil, fmt.Errorf("读取密钥失败: %v", err)
 	}
-
 	signer, err := ssh.ParsePrivateKey(pemBytes)
 	if err != nil {
-		return false, fmt.Errorf("解析密钥失败: %v", err)
+		return nil, fmt.Errorf("解析密钥失败: %v", err)
+	}
+	if !modTime.IsZero() {
+		sshKeyCache.Store(keyPath, &sshKeyCacheEntry{modTime: modTime, size: size, signer: signer})
+	}
+	return signer, nil
+}
+
+// attemptKeyAuthV2 尝试使用SSH密钥认证（使用 PluginContext）
+func attemptKeyAuthV2(ctx *vuln.PluginContext, username, keyPath string, timeout time.Duration) (bool, error) {
+	signer, err := loadSSHKeySigner(keyPath)
+	if err != nil {
+		return false, err
 	}
 
 	config := &ssh.ClientConfig{

@@ -119,11 +119,11 @@ func (s *PocStage) Run(ctx *pipeline.Context) error {
 		if end > len(ctx.WebAssets) {
 			end = len(ctx.WebAssets)
 		}
-		batchStats, batchHits, batchFailed := runPocBatch(stageCtx, ctx, exec, candidates, ctx.WebAssets[start:end], guard, concurrency)
+		batchStats, batchHits, batchFailed, batchProcessed := runPocBatch(stageCtx, ctx, exec, candidates, ctx.WebAssets[start:end], guard, concurrency)
 		overall.Merge(batchStats)
 		hits += batchHits
 		failed += batchFailed
-		completed = end
+		completed += batchProcessed
 		completedBatches = batchIndex + 1
 
 		message := fmt.Sprintf("WebPocScan 批次 %d/%d: 资产=%d 请求=%d 命中=%d 错误=%d 超时=%d",
@@ -146,6 +146,7 @@ func (s *PocStage) Run(ctx *pipeline.Context) error {
 			logPocScan(ctx, "WARN", warning)
 			if highErrorBatches >= 2 && completed < len(ctx.WebAssets) {
 				degraded = true
+				atomic.AddInt64(&ctx.IncompleteChecks, 1)
 				warning = "WebPocScan 连续批次错误率过高，已停止剩余 POC 验证；基础扫描结果不受影响"
 				ctx.Logger.Base(warning)
 				logPocScan(ctx, "WARN", warning)
@@ -184,7 +185,7 @@ func (s *PocStage) Run(ctx *pipeline.Context) error {
 	return nil
 }
 
-func runPocBatch(stageCtx context.Context, ctx *pipeline.Context, exec *poc.Executor, candidates []*poc.Template, assets []pipeline.WebAsset, guard *poc.HealthGuard, concurrency int) (poc.RunStats, int64, int64) {
+func runPocBatch(stageCtx context.Context, ctx *pipeline.Context, exec *poc.Executor, candidates []*poc.Template, assets []pipeline.WebAsset, guard *poc.HealthGuard, concurrency int) (poc.RunStats, int64, int64, int) {
 	if concurrency < 1 {
 		concurrency = 1
 	}
@@ -192,7 +193,7 @@ func runPocBatch(stageCtx context.Context, ctx *pipeline.Context, exec *poc.Exec
 	var wg sync.WaitGroup
 	var statsMu sync.Mutex
 	var aggregate poc.RunStats
-	var hits, failed int64
+	var hits, failed, processed int64
 	policy := poc.RunPolicy{
 		AssetRequestBudget:    ctx.Config.WebPocAssetRequestBudget,
 		TemplateRequestBudget: ctx.Config.WebPocTemplateRequestBudget,
@@ -202,7 +203,7 @@ func runPocBatch(stageCtx context.Context, ctx *pipeline.Context, exec *poc.Exec
 		select {
 		case <-stageCtx.Done():
 			wg.Wait()
-			return aggregate, hits, failed
+			return aggregate, hits, failed, int(atomic.LoadInt64(&processed))
 		case sem <- struct{}{}:
 		}
 		wg.Add(1)
@@ -211,6 +212,7 @@ func runPocBatch(stageCtx context.Context, ctx *pipeline.Context, exec *poc.Exec
 				<-sem
 				wg.Done()
 			}()
+			defer atomic.AddInt64(&processed, 1)
 			results, stats := exec.RunWithStats(stageCtx, asset, candidates, policy)
 			statsMu.Lock()
 			aggregate.Merge(stats)
@@ -225,7 +227,7 @@ func runPocBatch(stageCtx context.Context, ctx *pipeline.Context, exec *poc.Exec
 		}(asset)
 	}
 	wg.Wait()
-	return aggregate, hits, failed
+	return aggregate, hits, failed, int(atomic.LoadInt64(&processed))
 }
 
 func formatPocCompatibility(report poc.LoadReport) string {
@@ -369,14 +371,16 @@ func savePocResult(ctx *pipeline.Context, asset pipeline.WebAsset, r poc.Result)
 		"poc_level":       string(t.Level),
 	}
 	port := asset.Port
-	_ = ctx.Collector.Add(&result.Result{
+	if err := ctx.Collector.Add(&result.Result{
 		Time:    time.Now(),
 		Type:    result.VULN,
 		Host:    asset.Host,
 		Port:    port,
 		Status:  t.ID,
 		Details: details,
-	})
+	}); err != nil {
+		return fmt.Errorf("save webpoc result: %w", err)
+	}
 	ctx.Logger.Successf("WebPoc 命中 [%s] %s %s (%s)", t.Severity, r.URL, t.ID, t.Category)
 	return nil
 }

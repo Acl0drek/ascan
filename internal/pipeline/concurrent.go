@@ -181,6 +181,10 @@ func (cp *ConcurrentPipeline) Run() error {
 				cp.ctx.Services = append(cp.ctx.Services, subCtx.Services...)
 				cp.ctx.WebAssets = append(cp.ctx.WebAssets, subCtx.WebAssets...)
 				mergeMu.Unlock()
+				// 子网段的不完整计数需合并回主 Context，否则 partial 状态会被吞掉
+				if incomplete := atomic.LoadInt64(&subCtx.IncompleteChecks); incomplete > 0 {
+					atomic.AddInt64(&cp.ctx.IncompleteChecks, incomplete)
+				}
 			}()
 
 			cp.ctx.Logger.Basef("[subnet %s] started: %d hosts", g.Prefix, len(g.Hosts))

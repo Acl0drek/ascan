@@ -48,7 +48,7 @@ func (s *Stage) Run(ctx *pipeline.Context) error {
 	// 初始化指纹引擎（外部规则文件失败时降级为内嵌规则）
 	eng := fingerprint.NewEngine(ctx.Config.FingerprintRules)
 	eng.EnableWappalyzer(ctx.Config.EnableWappalyzer)
-	activeFingerprints := newActiveFingerprintController(ctx.Config)
+	activeFingerprints := newActiveFingerprintController(ctx.Config, ctx.ProxyDialer)
 	if msg := eng.LoadError(); msg != "" {
 		ctx.Logger.Debugf("WebScan 指纹规则降级: %s", msg)
 	} else if ctx.Config.FingerprintRules != "" {
@@ -170,6 +170,9 @@ func finishWebScan(ctx *pipeline.Context, targets []WebTarget, assets []pipeline
 	for i := range assets {
 		if err := saveWebAssetResult(ctx, &assets[i]); err == nil {
 			saved++
+		} else {
+			logWebScan(ctx, "WARN", fmt.Sprintf("保存 Web 资产结果失败 %s: %v", assets[i].URL, err))
+			atomic.AddInt64(&ctx.IncompleteChecks, 1)
 		}
 	}
 
@@ -523,13 +526,15 @@ func saveWebAssetResult(ctx *pipeline.Context, asset *pipeline.WebAsset) error {
 		details["fingerprint_requests"] = asset.FingerprintRequests
 		details["fingerprint_request_errors"] = asset.FingerprintErrors
 	}
-	_ = ctx.Collector.Add(&result.Result{
+	if err := ctx.Collector.Add(&result.Result{
 		Time:    time.Now(),
 		Type:    result.SERVICE,
 		Host:    asset.Host,
 		Port:    asset.Port,
 		Status:  "identified",
 		Details: details,
-	})
+	}); err != nil {
+		return fmt.Errorf("save web asset result: %w", err)
+	}
 	return nil
 }

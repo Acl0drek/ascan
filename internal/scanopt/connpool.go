@@ -31,7 +31,7 @@ var ErrPoolFull = errors.New("connection pool full")
 // ConnPool TCP 连接闸门：限制同时存在的出站连接数。
 type ConnPool struct {
 	mu       sync.Mutex
-	conns    map[string]*pooledConn // addr -> 占用该额度的连接（用于 Cleanup 强制回收）
+	conns    map[net.Conn]*pooledConn // 已拨号未 Discard 的连接（用于 Cleanup 强制回收；以 conn 为键避免同 addr 并发覆盖）
 	maxConns int
 	active   int64
 	stats    PoolStats
@@ -59,7 +59,7 @@ func NewConnPool(maxConns int) *ConnPool {
 		maxConns = 1000
 	}
 	return &ConnPool{
-		conns:    make(map[string]*pooledConn),
+		conns:    make(map[net.Conn]*pooledConn),
 		maxConns: maxConns,
 	}
 }
@@ -82,7 +82,7 @@ func (p *ConnPool) Get(ctx context.Context, addr string, timeout time.Duration) 
 	}
 
 	p.mu.Lock()
-	p.conns[addr] = &pooledConn{
+	p.conns[conn] = &pooledConn{
 		conn:      conn,
 		createdAt: time.Now(),
 		lastUsed:  time.Now(),
@@ -109,16 +109,33 @@ func (p *ConnPool) Acquire(ctx context.Context) error {
 
 // Release 释放一个连接额度（与 Acquire 配对；不关闭任何连接）。
 func (p *ConnPool) Release() {
-	atomic.AddInt64(&p.active, -1)
+	p.releaseActive()
+}
+
+// releaseActive 额度减一，并保证 active 不会低于 0（防止重复 Release/Discard 造成负数）。
+func (p *ConnPool) releaseActive() {
+	for {
+		cur := atomic.LoadInt64(&p.active)
+		if cur <= 0 {
+			return
+		}
+		if atomic.CompareAndSwapInt64(&p.active, cur, cur-1) {
+			return
+		}
+	}
 }
 
 // Discard 连接用完归还：短连接扫描场景下直接关闭并释放额度。
 func (p *ConnPool) Discard(conn net.Conn) {
 	if conn != nil {
+		// 先注销登记，避免 Cleanup 重复关闭并重复扣减额度
+		p.mu.Lock()
+		delete(p.conns, conn)
+		p.mu.Unlock()
 		_ = conn.Close()
 	}
 	atomic.AddInt64(&p.stats.Evictions, 1)
-	atomic.AddInt64(&p.active, -1)
+	p.releaseActive()
 }
 
 // Close 关闭连接池：强制关闭仍在登记表中的连接并清零额度。
@@ -126,11 +143,9 @@ func (p *ConnPool) Discard(conn net.Conn) {
 func (p *ConnPool) Close() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for addr, pc := range p.conns {
-		if pc != nil && pc.conn != nil {
-			pc.conn.Close()
-		}
-		delete(p.conns, addr)
+	for conn := range p.conns {
+		conn.Close()
+		delete(p.conns, conn)
 	}
 	atomic.StoreInt64(&p.active, 0)
 }
@@ -162,12 +177,12 @@ func (p *ConnPool) Cleanup(maxIdleTime time.Duration) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
-	for addr, pc := range p.conns {
+	for conn, pc := range p.conns {
 		// 登记表中存在即说明该连接从未被 Discard（泄漏），超时后强制回收
-		if pc != nil && pc.conn != nil && now.Sub(pc.createdAt) > maxIdleTime {
-			pc.conn.Close()
-			delete(p.conns, addr)
-			atomic.AddInt64(&p.active, -1)
+		if pc != nil && now.Sub(pc.createdAt) > maxIdleTime {
+			conn.Close()
+			delete(p.conns, conn)
+			p.releaseActive()
 			atomic.AddInt64(&p.stats.Evictions, 1)
 		}
 	}
@@ -211,14 +226,17 @@ func (c *DNSCache) Lookup(host string) ([]string, error) {
 	c.mu.RLock()
 	if entry, ok := c.entries[host]; ok {
 		if time.Since(entry.createdAt) < c.ttl {
+			addrs := append([]string(nil), entry.addresses...)
 			c.mu.RUnlock()
-			return entry.addresses, nil
+			return addrs, nil
 		}
 	}
 	c.mu.RUnlock()
 
-	// 缓存未命中或过期，执行 DNS 查询
-	addrs, err := net.LookupHost(host)
+	// 缓存未命中或过期，执行 DNS 查询（带超时，避免不可达 DNS 阻塞整个扫描）
+	lookupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupHost(lookupCtx, host)
 	if err != nil {
 		return nil, err
 	}
@@ -230,12 +248,12 @@ func (c *DNSCache) Lookup(host string) ([]string, error) {
 		c.evictOldest()
 	}
 	c.entries[host] = &dnsEntry{
-		addresses: addrs,
+		addresses: append([]string(nil), addrs...),
 		createdAt: time.Now(),
 	}
 	c.mu.Unlock()
 
-	return addrs, nil
+	return append([]string(nil), addrs...), nil
 }
 
 // evictOldest 淘汰最旧的缓存条目

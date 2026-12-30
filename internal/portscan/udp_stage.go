@@ -58,7 +58,7 @@ func (s *Stage) runUDPStage(ctx *pipeline.Context, scanCtx context.Context, host
 		udpTimeout = 1500 * time.Millisecond
 	}
 
-	total := len(hosts) * len(udpPorts)
+	total := int64(len(hosts)) * int64(len(udpPorts))
 	logScan(ctx, "INFO", "PortScan", fmt.Sprintf("udp stage started: hosts=%d, udp_ports=%d, tasks=%d, workers=%d, timeout=%v (independent of TCP results)",
 		len(hosts), len(udpPorts), total, udpStageWorkers, udpTimeout))
 
@@ -85,7 +85,8 @@ func (s *Stage) runUDPStage(ctx *pipeline.Context, scanCtx context.Context, host
 			defer wg.Done()
 			for t := range tasks {
 				if budgetCtx.Err() != nil {
-					continue
+					// 预算已耗尽：剩余任务不再探测（计入 skipped，见下方统计）
+					break
 				}
 				res := s.udpEngine.ScanPort(budgetCtx, t.host, t.port, udpTimeout)
 				atomic.AddInt64(&scanned, 1)
@@ -121,12 +122,15 @@ enqueue:
 	for _, pr := range openPorts {
 		// 协议标记：protocol=udp，与 TCP 结果严格分离
 		ctx.OpenPorts = append(ctx.OpenPorts, pr)
-		saveOpenPortUDP(ctx, pr.Host, pr.Port)
+		if err := saveOpenPortUDP(ctx, pr.Host, pr.Port); err != nil {
+			logScan(ctx, "WARN", "PortScan", fmt.Sprintf("save udp open port %s:%d failed: %v", pr.Host, pr.Port, err))
+			atomic.AddInt64(&ctx.IncompleteChecks, 1)
+		}
 	}
 
 	if budgetCtx.Err() != nil && scanCtx.Err() == nil {
 		attempted := atomic.LoadInt64(&scanned)
-		skipped := total - int(attempted)
+		skipped := total - attempted
 		if skipped < 0 {
 			skipped = 0
 		}
@@ -139,14 +143,17 @@ enqueue:
 }
 
 // saveOpenPortUDP 保存 UDP 开放结果：Status 带 udp 标记，与 TCP 结果在报告层可区分。
-func saveOpenPortUDP(ctx *pipeline.Context, host string, port int) {
-	ctx.Collector.Add(&result.Result{
+func saveOpenPortUDP(ctx *pipeline.Context, host string, port int) error {
+	if err := ctx.Collector.Add(&result.Result{
 		Time:     time.Now(),
 		Type:     result.PORT,
 		Host:     host,
 		Port:     port,
 		Protocol: "udp",
 		Status:   "open(udp)",
-	})
+	}); err != nil {
+		return err
+	}
 	ctx.Logger.Infof("udp port open %s", net.JoinHostPort(host, strconv.Itoa(port)))
+	return nil
 }

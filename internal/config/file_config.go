@@ -300,16 +300,27 @@ func applyFileConfig(cfg *ScanConfig, in *configInputs, fc *fileConfig) {
 		cfg.Exploits = parseExploitList(cfg, strings.Join(fc.Scan.Exploits, ","))
 	}
 
+	// alive.* 为 scan.* 的别名段：两处同时配置且取值冲突时以 alive.* 为准并记录告警，
+	// 避免静默覆盖导致用户无法察觉配置未生效。
 	if fc.Alive.FastAlive != nil {
+		if fc.Scan.FastAlive != nil && *fc.Scan.FastAlive != *fc.Alive.FastAlive {
+			cfg.ConfigWarnings = append(cfg.ConfigWarnings, "配置冲突: scan.fast_alive 与 alive.fast_alive 不一致，已采用 alive.fast_alive")
+		}
 		cfg.FastAlive = *fc.Alive.FastAlive
 	}
 	if fc.Alive.Ports != "" {
 		in.fastAlivePorts = fc.Alive.Ports
 	}
 	if fc.Alive.NoAlive != nil {
+		if fc.Scan.NoAlive != nil && *fc.Scan.NoAlive != *fc.Alive.NoAlive {
+			cfg.ConfigWarnings = append(cfg.ConfigWarnings, "配置冲突: scan.no_alive 与 alive.no_alive 不一致，已采用 alive.no_alive")
+		}
 		cfg.DisablePing = *fc.Alive.NoAlive
 	}
 	if fc.Alive.Ping != nil {
+		if fc.Scan.UsePing != nil && *fc.Scan.UsePing != *fc.Alive.Ping {
+			cfg.ConfigWarnings = append(cfg.ConfigWarnings, "配置冲突: scan.use_ping 与 alive.ping 不一致，已采用 alive.ping")
+		}
 		cfg.UsePing = *fc.Alive.Ping
 	}
 	// P14-L4: 探活增强配置

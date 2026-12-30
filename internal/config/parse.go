@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"encoding/hex"
 	"fmt"
-	"math/rand"
 	"net"
 	"os"
 	"sort"
@@ -310,6 +309,19 @@ func parseFullRange(startIP, endIP string) []string {
 	return result
 }
 
+// hasSubnet8Spec 判断主机输入中是否包含 /8（含 "10" 别名）目标。
+func hasSubnet8Spec(spec string) bool {
+	for _, token := range strings.Split(spec, ",") {
+		token = strings.TrimSpace(token)
+		if token == "10" || strings.HasSuffix(token, "/8") {
+			return true
+		}
+	}
+	return false
+}
+
+// parseSubnet8 对 /8 目标做确定性抽样（避免生成千万级地址耗尽内存）。
+// 抽样为固定模式（无随机），保证同一输入结果可复现；调用方应给出抽样提示。
 func parseSubnet8(subnet string) []string {
 	base := subnet[:len(subnet)-2]
 	if net.ParseIP(base) == nil {
@@ -323,7 +335,7 @@ func parseSubnet8(subnet string) []string {
 			ips = append(ips,
 				fmt.Sprintf("%s.%d.%d.1", first, sec, third),
 				fmt.Sprintf("%s.%d.%d.254", first, sec, third),
-				fmt.Sprintf("%s.%d.%d.%d", first, sec, third, rand.Intn(252)+2),
+				fmt.Sprintf("%s.%d.%d.2", first, sec, third),
 			)
 		}
 	}
@@ -331,7 +343,7 @@ func parseSubnet8(subnet string) []string {
 		for third := 0; third < 256; third += 32 {
 			ips = append(ips,
 				fmt.Sprintf("%s.%d.%d.1", first, sec, third),
-				fmt.Sprintf("%s.%d.%d.%d", first, sec, third, rand.Intn(252)+2),
+				fmt.Sprintf("%s.%d.%d.2", first, sec, third),
 			)
 		}
 	}
@@ -391,6 +403,7 @@ func parseURLList(target, urlsFile string) []string {
 	for u := range m {
 		result = append(result, u)
 	}
+	sort.Strings(result)
 	return result
 }
 
@@ -552,6 +565,9 @@ func isValidHostname(h string) bool {
 		if label == "" || len(label) > 63 {
 			return false
 		}
+		if strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return false
+		}
 		for _, c := range label {
 			ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
 				(c >= '0' && c <= '9') || c == '-' || c == '_'
@@ -580,11 +596,11 @@ func intToIP(n int) string {
 	return fmt.Sprintf("%d.%d.%d.%d", (n>>24)&0xFF, (n>>16)&0xFF, (n>>8)&0xFF, n&0xFF)
 }
 
-// PortsFromString 解析逗号分隔的端口字符串
+// PortsFromString 解析逗号分隔的端口字符串（忽略非数字与超出 1-65535 的值）
 func PortsFromString(s string) []int {
 	var ports []int
 	for _, p := range strings.Split(s, ",") {
-		if v, err := strconv.Atoi(strings.TrimSpace(p)); err == nil {
+		if v, err := strconv.Atoi(strings.TrimSpace(p)); err == nil && v >= 1 && v <= 65535 {
 			ports = append(ports, v)
 		}
 	}

@@ -5,7 +5,7 @@ import (
 	"ascan/internal/pipeline"
 	"ascan/internal/result"
 	"ascan/internal/store"
-	"bytes"
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -67,7 +67,7 @@ func (s *Stage) Run(ctx *pipeline.Context) error {
 			}
 			saveDiscoveryProgress(ctx, "running", int64(len(hosts)), 0, "fallback icmp/ping probing")
 			if ctx.Config.UsePing {
-				alive = runPing(hosts, ctx.Logger)
+				alive = runPing(ctx, hosts, ctx.Logger)
 			} else {
 				alive = probeICMP(ctx, hosts)
 			}
@@ -75,7 +75,7 @@ func (s *Stage) Run(ctx *pipeline.Context) error {
 		}
 	} else if ctx.Config.UsePing {
 		saveDiscoveryProgress(ctx, "running", int64(len(hosts)), 0, "system ping probing")
-		alive = runPing(hosts, ctx.Logger)
+		alive = runPing(ctx, hosts, ctx.Logger)
 		usedICMP = true // Ping 同样可能被过滤，响应率低时也触发 TCP 补充探测
 	} else {
 		saveDiscoveryProgress(ctx, "running", int64(len(hosts)), 0, "icmp probing")
@@ -254,7 +254,7 @@ func probeICMP(ctx *pipeline.Context, hosts []string) []string {
 	}
 
 	logger.Base("ICMP 不可用, 降级为 Ping")
-	return runPing(hosts, logger)
+	return runPing(ctx, hosts, logger)
 }
 
 // runICMPListen ICMP 监听模式探活（P14-L4 改造）。
@@ -427,15 +427,24 @@ func icmpAlive(host string) bool {
 	return err == nil
 }
 
-func runPing(hosts []string, logger *log.Logger) []string {
+func runPing(ctx *pipeline.Context, hosts []string, logger *log.Logger) []string {
 	var mu sync.Mutex
 	var alive []string
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 50)
+	runCtx := context.Background()
+	if ctx != nil {
+		runCtx = ctx.BaseContext()
+	}
 
 	for _, host := range hosts {
+		select {
+		case <-runCtx.Done():
+			wg.Wait()
+			return alive
+		case sem <- struct{}{}:
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(h string) {
 			defer func() { <-sem; wg.Done() }()
 			if execPing(h) {
@@ -449,30 +458,25 @@ func runPing(hosts []string, logger *log.Logger) []string {
 	return alive
 }
 
+// execPing 调用系统 ping 判断主机是否响应。
+// 使用参数数组直接执行 ping（不经过 shell），避免命令注入；以退出码判定可达性，
+// 不再解析输出文本（旧实现依赖 strings.Count(output, ip) > 2，脆弱且误判）。
 func execPing(ip string) bool {
-	for _, ch := range []string{";", "&", "|", "`", "$", "\\", "'", "%", "\"", "\n"} {
-		if strings.Contains(ip, ch) {
-			return false
-		}
+	ip = strings.TrimSpace(ip)
+	if ip == "" || strings.ContainsAny(ip, "; &|`$\\'\"%\n\r\t") {
+		return false
 	}
 
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":
-		cmd = exec.Command("cmd", "/c", fmt.Sprintf("ping -n 1 -w 1 %s && echo true || echo false", ip))
+		cmd = exec.Command("ping", "-n", "1", "-w", "1000", ip)
 	case "darwin":
-		cmd = exec.Command("/bin/bash", "-c", fmt.Sprintf("ping -c 1 -W 1 %s && echo true || echo false", ip))
+		cmd = exec.Command("ping", "-c", "1", "-W", "1000", ip)
 	default:
-		cmd = exec.Command("/bin/bash", "-c", fmt.Sprintf("ping -c 1 -w 1 %s && echo true || echo false", ip))
+		cmd = exec.Command("ping", "-c", "1", "-W", "1", ip)
 	}
-
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil {
-		return false
-	}
-	output := out.String()
-	return strings.Contains(output, "true") && strings.Count(output, ip) > 2
+	return cmd.Run() == nil
 }
 
 // makeICMP 构造标准 ICMP Echo Request 报文。

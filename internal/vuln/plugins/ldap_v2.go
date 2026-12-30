@@ -20,6 +20,7 @@ import (
 	"ascan/Common"
 	"ascan/internal/vuln"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"strings"
@@ -108,6 +109,19 @@ func ldapConnectV2(ctx context.Context, pluginCtx *vuln.PluginContext, user, pas
 	if err != nil {
 		return false, err
 	}
+	// LDAPS（636）/ Global Catalog TLS（3269）需要先完成 TLS 握手，否则直接发 LDAP 报文会失败
+	useTLS := pluginCtx.Target.Port == 636 || pluginCtx.Target.Port == 3269
+	if useTLS {
+		tlsConn := tls.Client(conn, &tls.Config{ //nolint:gosec
+			ServerName:         pluginCtx.Target.Host,
+			InsecureSkipVerify: true,
+		})
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			_ = conn.Close()
+			return false, err
+		}
+		conn = tlsConn
+	}
 	// 命中取消时关闭连接以中断阻塞中的 Bind/Search。
 	closed := false
 	defer func() {
@@ -116,7 +130,7 @@ func ldapConnectV2(ctx context.Context, pluginCtx *vuln.PluginContext, user, pas
 		}
 	}()
 
-	l := ldap.NewConn(conn, false)
+	l := ldap.NewConn(conn, useTLS)
 	defer l.Close()
 	go l.Start()
 

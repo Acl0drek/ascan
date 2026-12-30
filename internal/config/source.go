@@ -54,11 +54,11 @@ func fileHasPorts(fc *fileConfig) bool {
 }
 
 func fileHasScan(fc *fileConfig) bool {
-	return fc != nil && (fc.Scan.Mode != "" || fc.Scan.Threads > 0 || fc.Scan.ModuleThreads > 0 || fc.Scan.Timeout > 0 || fc.Scan.GlobalTimeout > 0 || fc.Scan.DisablePing != nil || fc.Scan.NoAlive != nil || fc.Scan.UsePing != nil || fc.Scan.FastAlive != nil || fc.Scan.EnableFinger != nil || fc.Scan.LocalMode != nil || fc.Scan.MaxRetries > 0 || fc.Scan.AdaptivePool != nil || fc.Scan.TieredScan != nil || fc.Scan.EnableSYNScan != nil || fc.Scan.EnableUDPScan != nil || fc.Scan.UDPPorts != "" || fc.Scan.AdaptiveTimeout != nil || fc.Scan.RateLimit > 0 || fc.Scan.Interface != "" || fc.Scan.DisableFingerprint != nil)
+	return fc != nil && (fc.Scan.Mode != "" || fc.Scan.Threads > 0 || fc.Scan.ModuleThreads > 0 || fc.Scan.Timeout > 0 || fc.Scan.GlobalTimeout > 0 || fc.Scan.DisablePing != nil || fc.Scan.NoAlive != nil || fc.Scan.UsePing != nil || fc.Scan.FastAlive != nil || fc.Scan.FastAlivePorts != "" || fc.Scan.EnableFinger != nil || fc.Scan.LocalMode != nil || fc.Scan.LocalAllowHighRisk != nil || fc.Scan.MaxRetries > 0 || fc.Scan.AdaptivePool != nil || fc.Scan.TieredScan != nil || fc.Scan.EnableSYNScan != nil || fc.Scan.EnableUDPScan != nil || fc.Scan.UDPPorts != "" || fc.Scan.AdaptiveTimeout != nil || fc.Scan.RateLimit > 0 || fc.Scan.Interface != "" || fc.Scan.DisableFingerprint != nil || len(fc.Scan.Exploits) > 0 || fc.Scan.ProxyVerifyForce != nil || fc.Scan.ProxyVerifyBudget > 0 || fc.Scan.ProxyVerifyDisable != nil)
 }
 
 func fileHasAlive(fc *fileConfig) bool {
-	return fc != nil && (fc.Alive.FastAlive != nil || fc.Alive.Ports != "" || fc.Alive.NoAlive != nil || fc.Alive.Ping != nil)
+	return fc != nil && (fc.Alive.FastAlive != nil || fc.Alive.Ports != "" || fc.Alive.NoAlive != nil || fc.Alive.Ping != nil || fc.Alive.TCPProbe != nil || fc.Alive.TCPProbeThreshold != nil || fc.Alive.ICMPRate > 0)
 }
 
 func fileHasAuth(fc *fileConfig) bool {

@@ -135,9 +135,8 @@ func (w *TXTWriter) Write(result *ScanResult) error {
 		if _, err := w.realtimeFile.WriteString(line + "\n"); err != nil {
 			return fmt.Errorf("failed to write realtime backup: %w", err)
 		}
-		if err := w.realtimeFile.Sync(); err != nil {
-			return fmt.Errorf("failed to sync realtime backup: %w", err)
-		}
+		// 不再每行 fsync：实时备份依赖 OS 页缓存即可防进程崩溃丢失，
+		// 每行 Sync 会让大结果集的写入吞吐下降一个数量级。
 	}
 
 	return nil
@@ -452,8 +451,9 @@ type JSONWriter struct {
 	mu           sync.Mutex
 	closed       bool
 	buffer       *ResultBuffer
-	realtimeFile *os.File // 实时备份文件（NDJSON格式）
-	realtimePath string   // 实时备份文件路径
+	realtimeFile *os.File  // 实时备份文件（NDJSON格式）
+	realtimePath string    // 实时备份文件路径
+	startedAt    time.Time // 写入器创建时间（扫描开始时间）
 }
 
 // JSONOutput JSON输出结构
@@ -494,6 +494,7 @@ func NewJSONWriter(filePath string) (*JSONWriter, error) {
 		buffer:       NewResultBuffer(),
 		realtimeFile: realtimeFile,
 		realtimePath: realtimePath,
+		startedAt:    time.Now(),
 	}, nil
 }
 
@@ -526,9 +527,8 @@ func (w *JSONWriter) Write(result *ScanResult) error {
 		if _, err := w.realtimeFile.Write(append(data, '\n')); err != nil {
 			return fmt.Errorf("failed to write realtime backup: %w", err)
 		}
-		if err := w.realtimeFile.Sync(); err != nil {
-			return fmt.Errorf("failed to sync realtime backup: %w", err)
-		}
+		// 不再每行 fsync：实时备份依赖 OS 页缓存即可防进程崩溃丢失，
+		// 每行 Sync 会让大结果集的写入吞吐下降一个数量级。
 	}
 
 	return nil
@@ -549,8 +549,12 @@ func (w *JSONWriter) Close() error {
 	}
 
 	hosts, ports, services, vulns := w.buffer.Summary()
+	scanTime := w.startedAt
+	if scanTime.IsZero() {
+		scanTime = time.Now()
+	}
 	output := JSONOutput{
-		ScanTime: time.Now(),
+		ScanTime: scanTime,
 		Summary: JSONSummary{
 			TotalHosts:    hosts,
 			TotalPorts:    ports,
@@ -661,9 +665,8 @@ func (w *CSVWriter) Write(result *ScanResult) error {
 		if _, err := w.realtimeFile.Write(append(data, '\n')); err != nil {
 			return fmt.Errorf("failed to write realtime backup: %w", err)
 		}
-		if err := w.realtimeFile.Sync(); err != nil {
-			return fmt.Errorf("failed to sync realtime backup: %w", err)
-		}
+		// 不再每行 fsync：实时备份依赖 OS 页缓存即可防进程崩溃丢失，
+		// 每行 Sync 会让大结果集的写入吞吐下降一个数量级。
 	}
 
 	return nil
@@ -683,11 +686,17 @@ func (w *CSVWriter) Close() error {
 		return nil
 	}
 
-	// 写入各分类
-	w.writeSection("# Hosts", []string{"Target"}, w.buffer.HostResults, w.formatHostRecord)
-	w.writeSection("# Ports", []string{"Target", "Port", "Status"}, w.buffer.PortResults, w.formatPortRecord)
-	w.writeSection("# Services", []string{"Target", "Service", "Version", "Title", "Status", "Server", "Fingerprints", "Banner"}, w.buffer.ServiceResults, w.formatServiceRecord)
-	w.writeSection("# Vulns", []string{"Target", "Type", "Details"}, w.buffer.VulnResults, w.formatVulnRecord)
+	// 写入各分类（任一分类写入失败时记录首个错误，关闭时返回）
+	var firstErr error
+	record := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	record(w.writeSection("# Hosts", []string{"Target"}, w.buffer.HostResults, w.formatHostRecord))
+	record(w.writeSection("# Ports", []string{"Target", "Port", "Status"}, w.buffer.PortResults, w.formatPortRecord))
+	record(w.writeSection("# Services", []string{"Target", "Service", "Version", "Title", "Status", "Server", "Fingerprints", "Banner"}, w.buffer.ServiceResults, w.formatServiceRecord))
+	record(w.writeSection("# Vulns", []string{"Target", "Type", "Details"}, w.buffer.VulnResults, w.formatVulnRecord))
 
 	w.closed = true
 
@@ -698,6 +707,9 @@ func (w *CSVWriter) Close() error {
 	}
 
 	w.csvWriter.Flush()
+	if firstErr != nil {
+		return firstErr
+	}
 	if err := w.csvWriter.Error(); err != nil {
 		return err
 	}
@@ -707,22 +719,28 @@ func (w *CSVWriter) Close() error {
 	return w.file.Close()
 }
 
-func (w *CSVWriter) writeSection(title string, headers []string, results []*ScanResult, formatter func(*ScanResult) []string) {
+func (w *CSVWriter) writeSection(title string, headers []string, results []*ScanResult, formatter func(*ScanResult) []string) error {
 	if len(results) == 0 {
-		return
+		return nil
 	}
 
-	_ = w.csvWriter.Write([]string{title})
-	_ = w.csvWriter.Write(headers)
+	if err := w.csvWriter.Write([]string{title}); err != nil {
+		return err
+	}
+	if err := w.csvWriter.Write(headers); err != nil {
+		return err
+	}
 
 	for _, result := range results {
 		row := formatter(result)
 		for i, value := range row {
 			row[i] = csvText(value)
 		}
-		_ = w.csvWriter.Write(row)
+		if err := w.csvWriter.Write(row); err != nil {
+			return err
+		}
 	}
-	_ = w.csvWriter.Write([]string{})
+	return w.csvWriter.Write([]string{})
 }
 
 // CSV 引号只处理分隔符，电子表格仍可能将外部文本当作公式。
@@ -747,7 +765,11 @@ func (w *CSVWriter) formatPortRecord(result *ScanResult) []string {
 			port = fmt.Sprintf("%v", p)
 		}
 	}
-	return []string{result.Target, port, "open"}
+	status := result.Status
+	if status == "" {
+		status = "open"
+	}
+	return []string{result.Target, port, status}
 }
 
 func (w *CSVWriter) formatServiceRecord(result *ScanResult) []string {

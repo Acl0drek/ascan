@@ -15,6 +15,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net"
+	"net/url"
+	"strconv"
 	"time"
 
 	_ "github.com/denisenkom/go-mssqldb"
@@ -84,10 +87,17 @@ func mssqlTryCredentialV2(ctx context.Context, pluginCtx *vuln.PluginContext, us
 
 // mssqlConnectV2 尝试 MSSQL 连接并验证凭据。
 func mssqlConnectV2(ctx context.Context, pluginCtx *vuln.PluginContext, user, pass string, timeout time.Duration) (bool, error) {
-	connStr := fmt.Sprintf(
-		"server=%s;user id=%s;password=%s;port=%v;encrypt=disable;",
-		pluginCtx.Target.Host, user, pass, pluginCtx.Target.Port,
-	)
+	// 使用 URL 形式构造 DSN：用户名/密码中的 ; { } @ 等字符会被正确转义，
+	// 避免手工拼接被特殊字符截断或注入额外连接参数。
+	u := &url.URL{
+		Scheme: "sqlserver",
+		User:   url.UserPassword(user, pass),
+		Host:   net.JoinHostPort(pluginCtx.Target.Host, strconv.Itoa(pluginCtx.Target.Port)),
+	}
+	q := u.Query()
+	q.Set("encrypt", "disable")
+	u.RawQuery = q.Encode()
+	connStr := u.String()
 
 	db, err := sql.Open("mssql", connStr)
 	if err != nil {

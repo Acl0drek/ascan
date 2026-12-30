@@ -147,6 +147,7 @@ func finalizeConfig(cfg *ScanConfig, in configInputs, tieredExplicit bool) {
 		return
 	}
 	cfg.RawTargets = strings.TrimSpace(in.host)
+	cfg.RawExcludeHosts = strings.TrimSpace(in.excludeHosts)
 	cfg.RawExcludePorts = strings.TrimSpace(in.excludePorts)
 	cfg.RawURLs = strings.TrimSpace(in.targetURL)
 	cfg.RawFastAlivePorts = strings.TrimSpace(in.fastAlivePorts)
@@ -173,6 +174,9 @@ func finalizeConfig(cfg *ScanConfig, in configInputs, tieredExplicit bool) {
 	cfg.Ports = ParsePorts(portsStr)
 	cfg.ExcludePorts = ParsePorts(in.excludePorts)
 	cfg.Targets, cfg.HostPorts = ParseTargets(in.host, in.hostsFile, in.excludeHosts, portsStr)
+	if hasSubnet8Spec(in.host) {
+		addConfigWarning(cfg, "检测到 /8 目标：为避免生成千万级地址，当前仅抽样扫描部分主机；如需完整覆盖请改用更小的 CIDR（如 /16 或 /24）")
+	}
 	cfg.URLs = parseURLList(in.targetURL, in.urlsFile)
 	cfg.FastAlivePorts = ParsePorts(in.fastAlivePorts)
 	cfg.UDPPorts = ParsePorts(in.udpPorts)

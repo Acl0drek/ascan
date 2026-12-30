@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +13,9 @@ import (
 
 	_ "modernc.org/sqlite"
 )
+
+// ErrWriteDisabled 写入已因锁等待过久降级（调用方应记录并提示数据未落库）。
+var ErrWriteDisabled = errors.New("store: writes disabled due to lock contention")
 
 // ScanRecord 扫描记录
 type ScanRecord struct {
@@ -120,12 +124,20 @@ type LogRecord struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// writeDisabledCooldown 写入降级后的冷却时间：冷却结束后允许重试写入，
+// 成功则自动恢复，避免一次锁抖动导致后续所有持久化永久失效。
+const writeDisabledCooldown = 30 * time.Second
+
+// maxCheckpointsPerStage 每个 (scan_id, stage) 保留的历史断点条数上限。
+const maxCheckpointsPerStage = 20
+
 // DB 扫描数据持久化存储
 type DB struct {
-	db            *sql.DB
-	writeDisabled atomic.Bool // 写入降级标志：锁等待超阈值后禁用写入
-	lockFailCount atomic.Int64
-	maxLockFails  int64 // 超过此阈值后禁用写入
+	db              *sql.DB
+	writeDisabled   atomic.Bool  // 写入降级标志：锁等待超阈值后禁用写入
+	writeDisabledAt atomic.Int64 // 进入降级的时间（UnixNano）
+	lockFailCount   atomic.Int64
+	maxLockFails    int64 // 超过此阈值后禁用写入
 }
 
 // Open 打开或创建数据库
@@ -510,7 +522,9 @@ func (s *DB) GetHostVulns(host string) ([]*VulnRecord, error) {
 	return vulns, nil
 }
 
-// SaveCheckpoint 保存扫描断点
+// SaveCheckpoint 保存扫描断点。
+// 仅保留每个 (scan_id, stage) 最近 maxCheckpointsPerStage 条记录，
+// 避免大扫描高频 checkpoint 导致表无限增长（读取方只取最新一条）。
 func (s *DB) SaveCheckpoint(scanID int64, stage string, completed, pending, state interface{}) error {
 	completedJSON, _ := json.Marshal(completed)
 	pendingJSON, _ := json.Marshal(pending)
@@ -520,13 +534,23 @@ func (s *DB) SaveCheckpoint(scanID int64, stage string, completed, pending, stat
 		`INSERT INTO checkpoints (scan_id, stage, completed_work, pending_work, state, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
 		scanID, stage, string(completedJSON), string(pendingJSON), string(stateJSON), time.Now(),
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	// 清理历史断点（best-effort：清理失败不影响本次保存结果）。
+	_, _ = s.db.Exec(
+		`DELETE FROM checkpoints WHERE scan_id=? AND stage=? AND id NOT IN (
+			SELECT id FROM checkpoints WHERE scan_id=? AND stage=? ORDER BY id DESC LIMIT ?
+		)`,
+		scanID, stage, scanID, stage, maxCheckpointsPerStage,
+	)
+	return nil
 }
 
 // GetLatestCheckpoint 获取最新的断点
 func (s *DB) GetLatestCheckpoint(scanID int64) (*CheckpointRecord, error) {
 	row := s.db.QueryRow(
-		`SELECT id, scan_id, stage, completed_work, pending_work, state, created_at FROM checkpoints WHERE scan_id=? ORDER BY created_at DESC LIMIT 1`,
+		`SELECT id, scan_id, stage, completed_work, pending_work, state, created_at FROM checkpoints WHERE scan_id=? ORDER BY created_at DESC, id DESC LIMIT 1`,
 		scanID,
 	)
 	cp := &CheckpointRecord{}
@@ -588,6 +612,7 @@ func (s *DB) DeleteScan(scanID int64) error {
 		{`DELETE FROM scan_logs WHERE scan_id=?`, []any{scanID}},
 		{`DELETE FROM scan_progress WHERE scan_id=?`, []any{scanID}},
 		{`DELETE FROM checkpoints WHERE scan_id=?`, []any{scanID}},
+		{`DELETE FROM services WHERE scan_id=?`, []any{scanID}},
 		{`DELETE FROM vulns WHERE scan_id=?`, []any{scanID}},
 		{`DELETE FROM hosts WHERE scan_id=?`, []any{scanID}},
 		{`DELETE FROM scans WHERE id=?`, []any{scanID}},
@@ -615,10 +640,11 @@ func (s *DB) DeleteAllScans() error {
 		`DELETE FROM scan_logs`,
 		`DELETE FROM scan_progress`,
 		`DELETE FROM checkpoints`,
+		`DELETE FROM services`,
 		`DELETE FROM vulns`,
 		`DELETE FROM hosts`,
 		`DELETE FROM scans`,
-		`DELETE FROM sqlite_sequence WHERE name IN ('scans','hosts','vulns','checkpoints')`,
+		`DELETE FROM sqlite_sequence WHERE name IN ('scans','hosts','vulns','checkpoints','services')`,
 	} {
 		if _, err := tx.Exec(q); err != nil {
 			return fmt.Errorf("delete all: %w", err)
@@ -655,6 +681,7 @@ func resequenceScans(tx *sql.Tx) error {
 			`UPDATE scans SET id=? WHERE id=?`,
 			`UPDATE hosts SET scan_id=? WHERE scan_id=?`,
 			`UPDATE vulns SET scan_id=? WHERE scan_id=?`,
+			`UPDATE services SET scan_id=? WHERE scan_id=?`,
 			`UPDATE checkpoints SET scan_id=? WHERE scan_id=?`,
 			`UPDATE scan_progress SET scan_id=? WHERE scan_id=?`,
 			`UPDATE scan_logs SET scan_id=? WHERE scan_id=?`,
@@ -756,10 +783,20 @@ type OverallStats struct {
 func (s *DB) GetOverallStats() (*OverallStats, error) {
 	stats := &OverallStats{}
 
-	s.db.QueryRow(`SELECT COUNT(*) FROM scans`).Scan(&stats.TotalScans)
-	s.db.QueryRow(`SELECT COALESCE(SUM(total_host),0) FROM scans WHERE status='completed'`).Scan(&stats.TotalHosts)
-	s.db.QueryRow(`SELECT COALESCE(SUM(total_port),0) FROM scans WHERE status='completed'`).Scan(&stats.TotalPorts)
-	s.db.QueryRow(`SELECT COALESCE(SUM(total_vuln),0) FROM scans WHERE status='completed'`).Scan(&stats.TotalVulns)
+	queries := []struct {
+		sql string
+		dst any
+	}{
+		{`SELECT COUNT(*) FROM scans`, &stats.TotalScans},
+		{`SELECT COALESCE(SUM(total_host),0) FROM scans WHERE status='completed'`, &stats.TotalHosts},
+		{`SELECT COALESCE(SUM(total_port),0) FROM scans WHERE status='completed'`, &stats.TotalPorts},
+		{`SELECT COALESCE(SUM(total_vuln),0) FROM scans WHERE status='completed'`, &stats.TotalVulns},
+	}
+	for _, q := range queries {
+		if err := s.db.QueryRow(q.sql).Scan(q.dst); err != nil {
+			return nil, fmt.Errorf("overall stats query %q: %w", q.sql, err)
+		}
+	}
 
 	return stats, nil
 }
@@ -811,9 +848,12 @@ func (s *DB) SaveReport(scanID int64, hosts []*HostBatchItem, allVulns []*VulnBa
 		return nil
 	}
 
-	// 检查是否已降级
+	// 检查是否已降级：冷却期结束后允许重试，避免永久静默丢弃
 	if s.writeDisabled.Load() {
-		return nil // 降级：跳过写入
+		if time.Since(time.Unix(0, s.writeDisabledAt.Load())) < writeDisabledCooldown {
+			return ErrWriteDisabled // 降级：跳过写入并告知调用方
+		}
+		s.writeDisabled.Store(false)
 	}
 
 	tx, err := s.db.Begin()
@@ -825,6 +865,15 @@ func (s *DB) SaveReport(scanID int64, hosts []*HostBatchItem, allVulns []*VulnBa
 	defer tx.Rollback() // Commit 成功后 Rollback 为 no-op
 
 	now := time.Now()
+
+	// 幂等：同一 scan 重试/恢复重写时先清空旧结果，避免重复插入
+	for _, table := range []string{"hosts", "vulns"} {
+		if _, err := tx.Exec(`DELETE FROM `+table+` WHERE scan_id=?`, scanID); err != nil {
+			s.lockFailCount.Add(1)
+			s.checkDegradation()
+			return fmt.Errorf("clear %s: %w", table, err)
+		}
+	}
 
 	// 批量插入主机
 	if len(hosts) > 0 {
@@ -885,7 +934,10 @@ func (s *DB) SaveServiceDetails(scanID int64, services []*ServiceBatchItem) erro
 		return nil
 	}
 	if s.writeDisabled.Load() {
-		return nil
+		if time.Since(time.Unix(0, s.writeDisabledAt.Load())) < writeDisabledCooldown {
+			return ErrWriteDisabled
+		}
+		s.writeDisabled.Store(false)
 	}
 
 	tx, err := s.db.Begin()
@@ -895,6 +947,13 @@ func (s *DB) SaveServiceDetails(scanID int64, services []*ServiceBatchItem) erro
 		return fmt.Errorf("begin service tx: %w", err)
 	}
 	defer tx.Rollback()
+
+	// 幂等：同一 scan 重写服务明细时先清空旧数据
+	if _, err := tx.Exec(`DELETE FROM services WHERE scan_id=?`, scanID); err != nil {
+		s.lockFailCount.Add(1)
+		s.checkDegradation()
+		return fmt.Errorf("clear services: %w", err)
+	}
 
 	stmt, err := tx.Prepare(`INSERT INTO services (
 		scan_id, host, port, service, version, title, server, status, url,
@@ -945,8 +1004,8 @@ func (s *DB) SaveServiceDetails(scanID int64, services []*ServiceBatchItem) erro
 
 // checkDegradation 检查是否需要降级
 func (s *DB) checkDegradation() {
-	if s.lockFailCount.Load() >= s.maxLockFails {
-		s.writeDisabled.Store(true)
+	if s.lockFailCount.Load() >= s.maxLockFails && s.writeDisabled.CompareAndSwap(false, true) {
+		s.writeDisabledAt.Store(time.Now().UnixNano())
 	}
 }
 

@@ -32,11 +32,11 @@ type ProxyDialer interface {
 
 // ProxyCheckResult 代理自检结果
 type ProxyCheckResult struct {
-	OK        bool           // 代理是否可用
-	ProxyAddr string         // 实际使用的代理地址（host:port）
-	Elapsed   time.Duration  // 检查耗时
-	Err       error          // 失败原因
-	Hint      string         // 修复建议
+	OK        bool          // 代理是否可用
+	ProxyAddr string        // 实际使用的代理地址（host:port）
+	Elapsed   time.Duration // 检查耗时
+	Err       error         // 失败原因
+	Hint      string        // 修复建议
 }
 
 // NewProxyDialer 根据配置创建代理拨号器
@@ -207,6 +207,12 @@ func (d *socks5Dialer) DialContext(ctx context.Context, network, addr string) (n
 
 	select {
 	case <-ctx.Done():
+		// 取消后 dialer 可能仍会返回一个已建立的连接，需异步关闭避免泄漏
+		go func() {
+			if result := <-ch; result.conn != nil {
+				_ = result.conn.Close()
+			}
+		}()
 		return nil, ctx.Err()
 	case result := <-ch:
 		return result.conn, result.err
@@ -225,16 +231,27 @@ type httpProxyDialer struct {
 }
 
 func (d *httpProxyDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	// 解析代理 URL
-	proxyURL, err := url.Parse(d.addr)
-	if err != nil {
-		return nil, fmt.Errorf("parse proxy URL: %w", err)
+	// 解析代理地址：兼容 http://user:pass@host:port、user:pass@host:port 与 host:port
+	raw := strings.TrimSpace(d.addr)
+	var user *url.Userinfo
+	if strings.Contains(raw, "://") {
+		proxyURL, err := url.Parse(raw)
+		if err != nil {
+			return nil, fmt.Errorf("parse proxy URL: %w", err)
+		}
+		user = proxyURL.User
+	} else if idx := strings.LastIndex(raw, "@"); idx > 0 {
+		// 无 scheme 写法：手工拆出 user:pass 供 Proxy-Authorization 使用
+		userPass := raw[:idx]
+		if colonIdx := strings.Index(userPass, ":"); colonIdx > 0 {
+			user = url.UserPassword(userPass[:colonIdx], userPass[colonIdx+1:])
+		} else {
+			user = url.User(userPass)
+		}
 	}
-
-	// 连接到代理服务器
-	proxyAddr := proxyURL.Host
-	if !strings.Contains(proxyAddr, ":") {
-		proxyAddr = proxyAddr + ":8080"
+	proxyAddr, err := proxyHostPort(raw, "http")
+	if err != nil {
+		return nil, fmt.Errorf("parse proxy address: %w", err)
 	}
 
 	dialer := &net.Dialer{Timeout: d.timeout}
@@ -247,9 +264,9 @@ func (d *httpProxyDialer) DialContext(ctx context.Context, network, addr string)
 	connectReq := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n", addr, addr)
 
 	// 添加认证头
-	if proxyURL.User != nil {
-		password, _ := proxyURL.User.Password()
-		auth := proxyURL.User.Username() + ":" + password
+	if user != nil {
+		password, _ := user.Password()
+		auth := user.Username() + ":" + password
 		connectReq += fmt.Sprintf("Proxy-Authorization: Basic %s\r\n", base64Encode(auth))
 	}
 

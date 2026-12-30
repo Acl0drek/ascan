@@ -88,15 +88,15 @@ func (v *segmentView) Describe() string {
 
 // taskSpaceCheckpoint 任务空间快照，写入 taskSpaceStage checkpoint。
 type taskSpaceCheckpoint struct {
-	Version          int            `json:"version"`
-	Hosts            []string       `json:"hosts"`
-	HostsFingerprint string         `json:"hosts_fp"`
-	PortsFingerprint string         `json:"ports_fp"`
-	TotalTasks       int64          `json:"total_tasks"`
-	BatchSize        int            `json:"batch_size"`
-	TotalBatch       int            `json:"total_batch"`
-	Tiered           bool           `json:"tiered"`
-	Segment          *segmentView   `json:"segment"`
+	Version          int          `json:"version"`
+	Hosts            []string     `json:"hosts"`
+	HostsFingerprint string       `json:"hosts_fp"`
+	PortsFingerprint string       `json:"ports_fp"`
+	TotalTasks       int64        `json:"total_tasks"`
+	BatchSize        int          `json:"batch_size"`
+	TotalBatch       int          `json:"total_batch"`
+	Tiered           bool         `json:"tiered"`
+	Segment          *segmentView `json:"segment"`
 }
 
 // fingerprintPorts 计算端口列表指纹（FNV-1a，含顺序）。
@@ -212,25 +212,23 @@ func iterInputHosts(iter *taskIterator) []string { return iter.hosts }
 func iterPorts(iter *taskIterator) []int { return iter.ports }
 
 // PrepareResumeTaskSpace 写任务空间快照并返回恢复上下文：
-//   - 全新扫描（ctx.Resume == nil）：写 TaskSpace checkpoint，返回 nil；
-//   - 恢复扫描（ctx.Resume != nil）：解析 TaskSpace checkpoint，返回任务空间与逐批坐标。
+//   - 恢复扫描（ctx.Resume != nil）：先读取既有 TaskSpace checkpoint（上次扫描留下的
+//     任务空间与指纹），再写入本次快照，避免新快照覆盖导致恢复校验对象变成自身；
+//   - 全新扫描（ctx.Resume == nil）：只写 TaskSpace checkpoint，返回 nil。
 //
 // 该函数在 Stage.Run 构造迭代器后、runPortBatches 开始前调用一次。
 func PrepareResumeTaskSpace(ctx *pipeline.Context, hosts []string, ports []int, totalTasks int64, batchSize, totalBatch int, tiered bool) *taskSpaceCheckpoint {
+	var previous *taskSpaceCheckpoint
+	if ctx.Resume != nil && ctx.Store != nil && ctx.ScanID > 0 {
+		if cp, err := ctx.Store.GetLatestCheckpointByStage(ctx.ScanID, taskSpaceStage); err == nil && cp != nil {
+			row := &storeCheckpointRow{Stage: cp.Stage, State: cp.State}
+			if ts, err := loadTaskSpace(row); err == nil {
+				previous = ts
+			}
+		}
+	}
 	saveTaskSpaceCheckpoint(ctx, hosts, ports, totalTasks, batchSize, totalBatch, tiered)
-	if ctx.Resume == nil || ctx.Store == nil || ctx.ScanID <= 0 {
-		return nil
-	}
-	cp, err := ctx.Store.GetLatestCheckpointByStage(ctx.ScanID, taskSpaceStage)
-	if err != nil || cp == nil {
-		return nil
-	}
-	row := &storeCheckpointRow{Stage: cp.Stage, State: cp.State}
-	ts, err := loadTaskSpace(row)
-	if err != nil {
-		return nil
-	}
-	return ts
+	return previous
 }
 
 // loadTaskSpaceFromContext 从已注入的恢复状态间接取分段视图（恢复日志展示用）。
@@ -287,16 +285,16 @@ const segmentStage = "PortScan.Segment"
 
 // SegmentProgress 网段维度扫描进度（可 JSON 序列化，存于 checkpoint state）。
 type SegmentProgress struct {
-	Version         int      `json:"version"`
-	HostChunk       int      `json:"host_chunk"`        // 当前主机块（1-based）
-	HostChunks      int      `json:"host_chunks"`
-	PortSegment     int      `json:"port_segment"`      // 当前端口段（1-based）
-	PortSegments    int      `json:"port_segments"`
-	SubnetsTotal    int      `json:"subnets_total"`
-	SubnetsDone     []string `json:"subnets_done"`      // 已完整扫过的 /24 前缀
-	SubnetCurrent   string   `json:"subnet_current"`    // 当前正在扫的 /24 前缀
-	CompletedTasks  int64    `json:"completed_tasks"`
-	TotalTasks      int64    `json:"total_tasks"`
+	Version        int      `json:"version"`
+	HostChunk      int      `json:"host_chunk"` // 当前主机块（1-based）
+	HostChunks     int      `json:"host_chunks"`
+	PortSegment    int      `json:"port_segment"` // 当前端口段（1-based）
+	PortSegments   int      `json:"port_segments"`
+	SubnetsTotal   int      `json:"subnets_total"`
+	SubnetsDone    []string `json:"subnets_done"`   // 已完整扫过的 /24 前缀
+	SubnetCurrent  string   `json:"subnet_current"` // 当前正在扫的 /24 前缀
+	CompletedTasks int64    `json:"completed_tasks"`
+	TotalTasks     int64    `json:"total_tasks"`
 }
 
 // buildSegmentProgress 由迭代器当前位置与任务空间推导网段维度进度。
