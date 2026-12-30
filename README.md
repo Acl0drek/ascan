@@ -210,8 +210,6 @@ output:
 ./ascan -local -m localinfo
 ```
 
-新增插件请遵循 [docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md)。
-
 SDK 示例（默认安全能力集合，WebPoc/Nuclei/受控利用/本地高危需显式开启）：
 
 ```go
@@ -241,15 +239,6 @@ if err == nil {
 4. **代理失败会降级直连**：代理自检失败时告警并回退直连，需要严格出口边界时请在网络层限制。
 5. **`partial` 不等于安全**：超时、预算耗尽或认证被拒绝都可能导致未覆盖，请以任务状态与日志为准。
 6. **编译依赖 cgo**：无 C 工具链时无法构建 `cmd/ascan`、`pkg/ascan` 与插件包。
-
----
-
-## 文档
-
-- [AScan 实现笔记](docs/ASCAN_ENGINEERING.md)
-- [插件开发指南](docs/PLUGIN_DEVELOPMENT.md)
-- [代码审查报告](docs/CODE_REVIEW_REPORT.md)
-- [ROADMAP](ROADMAP.md)
 
 ---
 
