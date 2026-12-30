@@ -13,7 +13,7 @@ import (
 
 // version 程序版本：构建时可用 -ldflags "-X ascan/internal/config.version=x.y.z" 覆盖，
 // 规范值以仓库根 VERSION 文件为准。
-var version = "2.3.0"
+var version = "2.3.1"
 
 func Banner() {
 	colors := []color.Attribute{color.FgGreen, color.FgHiGreen}

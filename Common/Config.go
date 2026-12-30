@@ -10,7 +10,7 @@ import (
 
 // version 兼容层版本标记：与 internal/config 版本保持一致，
 // 构建时可用 -ldflags "-X ascan/Common.version=x.y.z" 覆盖。
-var version = "2.3.0"
+var version = "2.3.1"
 var Userdict = map[string][]string{
 	"ftp":        {"ftp", "admin", "www", "web", "root", "db", "wwwroot", "data"},
 	"mysql":      {"root", "mysql"},
