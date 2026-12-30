@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"math/rand"
 	"net"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -88,13 +87,7 @@ type SynScanEngine struct {
 // NewSynScanEngine 创建 SYN 扫描引擎
 // 尝试创建原始套接字，失败则返回 nil（回退到 Connect 扫描）
 func NewSynScanEngine() *SynScanEngine {
-	if runtime.GOOS == "windows" {
-		// Windows 平台使用专门的实现
-		return newWindowsSynScanEngine()
-	}
-
-	// Unix 平台
-	return newUnixSynScanEngine()
+	return newPlatformSynScanEngine()
 }
 
 func (e *SynScanEngine) Name() string            { return "syn" }
